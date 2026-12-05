@@ -6,6 +6,7 @@
     var effectOpacity = 'ADBE Effect Mask Opacity';
     var controlIds = ['0001', '0002', '0003', '0004', '0005', '0006', '0008', '0009', '0011', '0012'];
     var sharpenId = strokeMatch + '-0013';
+    var gradientIds = ['0015', '0016', '0017', '0018'];
 
     function require(condition, message) {
         if (!condition) { throw new Error(message); }
@@ -74,7 +75,7 @@
             '所选图层的时间重映射有启用的表达式。');
     }
 
-    function readControl(property) {
+    function readControl(property, keepSpatialPath) {
         require(property && (!property.canSetExpression || !property.expression),
             '已有描边参数包含表达式，无法迁移到预合成外层。');
         var control = { keys: [] };
@@ -93,6 +94,13 @@
                 key.outEase = property.keyOutTemporalEase(i);
                 key.continuous = property.keyTemporalContinuous(i);
                 key.autoBezier = property.keyTemporalAutoBezier(i);
+            }
+            if (keepSpatialPath && property.isSpatial) {
+                key.spatialIn = property.keyInSpatialTangent(i);
+                key.spatialOut = property.keyOutSpatialTangent(i);
+                key.spatialContinuous = property.keySpatialContinuous(i);
+                key.spatialAutoBezier = property.keySpatialAutoBezier(i);
+                key.roving = property.keyRoving(i);
             }
             control.keys.push(key);
         }
@@ -119,7 +127,114 @@
                     property.setTemporalAutoBezierAtKey(keyIndex, key.autoBezier);
                 }
             }
+            if (key.spatialIn) {
+                property.setSpatialAutoBezierAtKey(keyIndex, false);
+                property.setSpatialContinuousAtKey(keyIndex, false);
+                property.setSpatialTangentsAtKey(keyIndex, key.spatialIn, key.spatialOut);
+                property.setSpatialContinuousAtKey(keyIndex, key.spatialContinuous);
+                property.setSpatialAutoBezierAtKey(keyIndex, key.spatialAutoBezier);
+            }
             property.setLabelAtKey(keyIndex, key.label);
+        }
+        for (i = 0; i < control.keys.length; ++i) {
+            if (control.keys[i].roving) { property.setRovingAtKey(i + 1, true); }
+        }
+    }
+
+    function hasPointGradient(mode) {
+        if (mode.value === 3) { return true; }
+        for (var i = 0; i < mode.keys.length; ++i) {
+            if (mode.keys[i].value === 3) { return true; }
+        }
+        return false;
+    }
+
+    function hasAnimatedTransform(layer) {
+        if (layer.autoOrient !== AutoOrientType.NO_AUTO_ORIENT) { return true; }
+        var transform = layer.property('ADBE Transform Group');
+        var names = ['ADBE Anchor Point', 'ADBE Position', 'ADBE Scale', 'ADBE Rotate Z'];
+        for (var i = 0; i < names.length; ++i) {
+            var property = transform.property(names[i]);
+            if (property.numKeys > 1 || property.expressionEnabled) { return true; }
+            if (property.isSeparationLeader && property.dimensionsSeparated) {
+                for (var axis = 0; axis < 2; ++axis) {
+                    var follower = property.getSeparationFollower(axis);
+                    if (follower.numKeys > 1 || follower.expressionEnabled) { return true; }
+                }
+            }
+        }
+        return false;
+    }
+
+    function similarityScale(x, y) {
+        var xLength = x[0] * x[0] + x[1] * x[1];
+        var yLength = y[0] * y[0] + y[1] * y[1];
+        var dot = x[0] * y[0] + x[1] * y[1];
+        var tolerance = Math.max(xLength, yLength) * 0.0001;
+        return xLength > 0 && Math.abs(xLength - yLength) <= tolerance &&
+            Math.abs(dot) <= tolerance ? Math.sqrt(xLength) : 0;
+    }
+
+    function transformGradientPoints(layer, stroke) {
+        var points = [stroke.gradient[0], stroke.gradient[2]];
+        if (!points[0] && !points[1]) { return; }
+        var keepAppearance = hasPointGradient(stroke.controls[0]);
+        require(!keepAppearance || !hasAnimatedTransform(layer),
+            '轴向渐变需要位置、锚点、缩放和旋转保持固定，才能迁移到合成像素。');
+
+        var origin = layer.sourcePointToComp([0, 0]);
+        var xPoint = layer.sourcePointToComp([1, 0]);
+        var yPoint = layer.sourcePointToComp([0, 1]);
+        var x = [xPoint[0] - origin[0], xPoint[1] - origin[1]];
+        var y = [yPoint[0] - origin[0], yPoint[1] - origin[1]];
+        var sourcePar = layer.source.pixelAspect;
+        var compPar = layer.containingComp.pixelAspect;
+        var physicalScale = similarityScale([x[0] * compPar / sourcePar, x[1] / sourcePar],
+            [y[0] * compPar, y[1]]);
+        require(!keepAppearance || physicalScale > 0,
+            '轴向渐变需要等比例缩放，才能保留迁移前的颜色分布。');
+
+        function transformVector(value) {
+            return [x[0] * value[0] + y[0] * value[1], x[1] * value[0] + y[1] * value[1]];
+        }
+        function transformPoint(value) {
+            var vector = transformVector(value);
+            return [vector[0] + origin[0], vector[1] + origin[1]];
+        }
+        function scaleEase(ease, factors) {
+            var scaled = [];
+            for (var i = 0; i < ease.length; ++i) {
+                scaled.push(new KeyframeEase(ease[i].speed * factors[i], ease[i].influence));
+            }
+            return scaled;
+        }
+
+        var spatialScale = similarityScale(x, y);
+        var diagonal = Math.abs(x[1]) + Math.abs(y[0]) <= spatialScale * 0.0001;
+        for (var i = 0; i < points.length; ++i) {
+            var point = points[i];
+            if (!point) { continue; }
+            if (point.keys.length === 0) { point.value = transformPoint(point.value); }
+            for (var j = 0; j < point.keys.length; ++j) {
+                var key = point.keys[j];
+                key.value = transformPoint(key.value);
+                if (key.spatialIn) {
+                    require(!keepAppearance || spatialScale > 0,
+                        '轴向渐变的端点动效无法在当前像素长宽比下保持原路径。');
+                    key.spatialIn = transformVector(key.spatialIn);
+                    key.spatialOut = transformVector(key.spatialOut);
+                }
+                if (key.inEase) {
+                    var factors = key.spatialIn && spatialScale ? [spatialScale] :
+                        (!key.spatialIn && diagonal && key.inEase.length === 2 ? [x[0], y[1]] : null);
+                    require(!keepAppearance || factors,
+                        '轴向渐变的端点缓动无法在当前图层变换下准确迁移。');
+                    if (factors) {
+                        key.inEase = scaleEase(key.inEase, factors);
+                        key.outEase = scaleEase(key.outEase, factors);
+                    }
+                }
+            }
         }
     }
 
@@ -133,12 +248,16 @@
             if (effect.matchName !== strokeMatch) { continue; }
             require(i === effects.numProperties,
                 '如要迁移现有描边，请仅保留一个 MY Stroke 并把它放在效果列表末尾。');
-            result = { index: i, name: effect.name, enabled: effect.enabled && layer.effectsActive, controls: [] };
+            result = { index: i, name: effect.name, enabled: effect.enabled && layer.effectsActive, controls: [], gradient: [] };
             for (var j = 0; j < controlIds.length; ++j) {
                 result.controls.push(readControl(effect.property(strokeMatch + '-' + controlIds[j])));
             }
             var sharpen = effect.property(sharpenId);
             if (sharpen) { result.sharpen = readControl(sharpen); }
+            for (var g = 0; g < gradientIds.length; ++g) {
+                var parameter = effect.property(strokeMatch + '-' + gradientIds[g]);
+                result.gradient.push(parameter ? readControl(parameter, g % 2 === 0) : null);
+            }
             var compositing = effect.property(compositingGroup);
             if (compositing) {
                 var masks = compositing.property('ADBE Effect Mask Parade');
@@ -166,6 +285,11 @@
         if (existing.name !== 'Contour Studio') { stroke.name = existing.name; }
         for (var i = 0; i < controlIds.length; ++i) {
             writeControl(stroke.property(strokeMatch + '-' + controlIds[i]), existing.controls[i]);
+        }
+        for (var g = 0; g < gradientIds.length; ++g) {
+            if (existing.gradient[g]) {
+                writeControl(stroke.property(strokeMatch + '-' + gradientIds[g]), existing.gradient[g]);
+            }
         }
         if (existing.opacity) {
             writeControl(stroke.property(compositingGroup).property(effectOpacity), existing.opacity);
@@ -219,6 +343,7 @@
         var comp = layer.containingComp;
         checkLayer(comp, layer);
         var existing = readExistingStroke(layer);
+        if (existing) { transformGradientPoints(layer, existing); }
         var plain = isPlainSource(layer, existing);
         var mainSource = layer.source.mainSource;
         var isSolid = mainSource instanceof SolidSource;

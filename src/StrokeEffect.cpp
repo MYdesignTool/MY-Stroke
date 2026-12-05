@@ -35,8 +35,12 @@ enum ParamIndex {
     Feather,
     Opacity,
     GradientGroup,
+    GradientStartPoint,
     GradientStart,
+    GradientStartOpacity,
+    GradientEndPoint,
     GradientEnd,
+    GradientEndOpacity,
     GradientGroupEnd,
     SquareCorners,
     VisualWidth,
@@ -61,6 +65,10 @@ enum ParamId {
     VisualWidthId = 12,
     SharpenAlphaId = 13,
     ConvertToCompositionPixelsId = 14,
+    GradientStartPointId = 15,
+    GradientStartOpacityId = 16,
+    GradientEndPointId = 17,
+    GradientEndOpacityId = 18,
 };
 
 constexpr A_long kInputCheckout = 0;
@@ -90,7 +98,7 @@ struct UiLabel {
 
 struct UiLabels {
     UiLabel mode{"Fill Mode", L"填充模式"};
-    UiLabel modes{"Solid|Distance Gradient|Slope Gradient|Source Color Extension",
+    UiLabel modes{"Solid|Distance Gradient|Point Gradient|Source Color Extension",
                   L"纯色|距离渐变|梯度渐变|源颜色扩展"};
     UiLabel width{"Stroke Width", L"描边粗细"};
     UiLabel solidColor{"Stroke Color", L"描边颜色"};
@@ -98,8 +106,12 @@ struct UiLabels {
     UiLabel feather{"Stroke Feather", L"描边羽化"};
     UiLabel opacity{"Stroke Opacity", L"描边不透明度"};
     UiLabel gradient{"Gradient Settings", L"渐变设置"};
-    UiLabel start{"Start Color", L"起始颜色"};
+    UiLabel startPoint{"Start Point", L"开始点"};
+    UiLabel start{"Start Color", L"开始颜色"};
+    UiLabel startOpacity{"Start Opacity", L"开始不透明度"};
+    UiLabel endPoint{"End Point", L"结束点"};
     UiLabel end{"End Color", L"结束颜色"};
+    UiLabel endOpacity{"End Opacity", L"结束不透明度"};
     UiLabel square{"Square Corners", L"方角"};
     UiLabel useSquare{"Use Square Corners", L"使用方角"};
     UiLabel visualWidth{"Visual Width", L"视觉粗细"};
@@ -152,7 +164,7 @@ private:
     const Suite* suite_ = nullptr;
 };
 
-static_assert(STROKE_VERSION == PF_VERSION(1, 2, 0, PF_Stage_RELEASE, 1));
+static_assert(STROKE_VERSION == PF_VERSION(1, 3, 0, PF_Stage_RELEASE, 1));
 static_assert(STROKE_OUT_FLAGS == (PF_OutFlag_DEEP_COLOR_AWARE | PF_OutFlag_I_EXPAND_BUFFER));
 static_assert(STROKE_OUT_FLAGS2 ==
               (PF_OutFlag2_SUPPORTS_SMART_RENDER | PF_OutFlag2_FLOAT_COLOR_AWARE |
@@ -195,9 +207,17 @@ PF_Err ParamsSetup(PF_InData* in_data, PF_OutData* out_data)
                          PF_Precision_TENTHS, PF_ValueDisplayFlag_PERCENT, 0, OpacityId);
     PF_ADD_TOPICX(text.gradient.Get(), PF_ParamFlag_START_COLLAPSED, GradientGroupId);
     def = {};
+    PF_ADD_POINT(text.startPoint.Get(), 10, 50, FALSE, GradientStartPointId);
+    def = {};
     PF_ADD_COLOR(text.start.Get(), 255, 255, 255, GradientStartId);
+    PF_ADD_FLOAT_SLIDERX(text.startOpacity.Get(), 0, 100, 0, 100, 100,
+                         PF_Precision_TENTHS, PF_ValueDisplayFlag_PERCENT, 0, GradientStartOpacityId);
+    def = {};
+    PF_ADD_POINT(text.endPoint.Get(), 90, 50, FALSE, GradientEndPointId);
     def = {};
     PF_ADD_COLOR(text.end.Get(), 0, 0, 0, GradientEndId);
+    PF_ADD_FLOAT_SLIDERX(text.endOpacity.Get(), 0, 100, 0, 100, 100,
+                         PF_Precision_TENTHS, PF_ValueDisplayFlag_PERCENT, 0, GradientEndOpacityId);
     def = {};
     PF_END_TOPIC(GradientGroupEndId);
     def = {};
@@ -264,6 +284,8 @@ stroke::Settings ReadGeometry(PF_InData* in_data, PF_ParamDef* const params[])
     settings.sharpenSourceAlpha = params[SharpenAlpha]->u.bd.value != 0;
     settings.pixelSizeX = Ratio(in_data->pixel_aspect_ratio) / Ratio(in_data->downsample_x);
     settings.pixelSizeY = 1.0f / Ratio(in_data->downsample_y);
+    settings.gradientPixelSizeX = settings.pixelSizeX;
+    settings.gradientPixelSizeY = settings.pixelSizeY;
     if (params[VisualWidth]->u.bd.value && settings.width > 0 && settings.opacity > 0) {
         const auto scale = LayerScale(in_data);
         settings.pixelSizeX *= scale[0];
@@ -284,7 +306,19 @@ stroke::Color ReadColor(PF_InData* in_data,
     return {rgb.red / 255.0f, rgb.green / 255.0f, rgb.blue / 255.0f};
 }
 
-void ReadAppearance(PF_InData* in_data, PF_ParamDef* const params[], stroke::Settings& settings)
+stroke::Point ReadPoint(PF_InData* in_data, const ScopedSuite<PF_PointParamSuite1>& points,
+                        const PF_ParamDef* param, stroke::Point offset)
+{
+    A_FloatPoint value{};
+    if (points && !points->PF_GetFloatingPointValueFromPointDef(in_data->effect_ref, param, &value)) {
+        return {value.x + offset.x, value.y + offset.y};
+    }
+    constexpr double fixedUnit = 65536.0;
+    return {param->u.td.x_value / fixedUnit + offset.x, param->u.td.y_value / fixedUnit + offset.y};
+}
+
+void ReadAppearance(PF_InData* in_data, PF_ParamDef* const params[], stroke::Settings& settings,
+                    stroke::Point pointOffset)
 {
     const auto mode = params[Mode]->u.pd.value;
     if (mode >= 1 && mode <= 4) {
@@ -302,6 +336,14 @@ void ReadAppearance(PF_InData* in_data, PF_ParamDef* const params[], stroke::Set
     } else {
         settings.gradientStart = ReadColor(in_data, colors, params[GradientStart]);
         settings.gradientEnd = ReadColor(in_data, colors, params[GradientEnd]);
+    }
+    if (settings.fillMode == stroke::FillMode::PointGradient) {
+        ScopedSuite<PF_PointParamSuite1> points(in_data->pica_basicP, kPFPointParamSuite,
+                                               kPFPointParamSuiteVersion1);
+        settings.gradientStartPoint = ReadPoint(in_data, points, params[GradientStartPoint], pointOffset);
+        settings.gradientEndPoint = ReadPoint(in_data, points, params[GradientEndPoint], pointOffset);
+        settings.gradientStartOpacity = static_cast<float>(params[GradientStartOpacity]->u.fs_d.value) / 100.0f;
+        settings.gradientEndOpacity = static_cast<float>(params[GradientEndOpacity]->u.fs_d.value) / 100.0f;
     }
 }
 
@@ -340,7 +382,8 @@ PF_Err PreRender(PF_InData* in_data, PF_PreRenderExtra* extra)
 {
     constexpr ParamIndex renderParams[] = {
         Mode, Width, SolidColor, AlphaThreshold, Feather, Opacity,
-        GradientStart, GradientEnd, SquareCorners, VisualWidth, SharpenAlpha,
+        GradientStartPoint, GradientStart, GradientStartOpacity, GradientEndPoint, GradientEnd,
+        GradientEndOpacity, SquareCorners, VisualWidth, SharpenAlpha,
     };
     std::array<PF_ParamDef, ParamCount> values{};
     std::array<PF_ParamDef*, ParamCount> params{};
@@ -355,7 +398,9 @@ PF_Err PreRender(PF_InData* in_data, PF_PreRenderExtra* extra)
     // After Effects checks in parameters checked out during Smart Pre-Render.
     auto data = std::make_unique<stroke::Settings>(ReadGeometry(in_data, params.data()));
     auto& settings = *data;
-    ReadAppearance(in_data, params.data(), settings);
+    ReadAppearance(in_data, params.data(), settings,
+                   {-static_cast<double>(in_data->pre_effect_source_origin_x),
+                    -static_cast<double>(in_data->pre_effect_source_origin_y)});
     if (extra->cb->GuidMixInPtr) {
         // AE requires a contribution on every pre-render when GUID mixing is enabled.
         const float pixelSize[] = {settings.pixelSizeX, settings.pixelSizeY};
@@ -467,7 +512,9 @@ PF_Err FrameSetup(PF_InData* in_data, PF_OutData* out_data, PF_ParamDef* params[
 PF_Err Render(PF_InData* in_data, PF_ParamDef* params[], PF_EffectWorld* output)
 {
     auto settings = ReadGeometry(in_data, params);
-    ReadAppearance(in_data, params, settings);
+    ReadAppearance(in_data, params, settings,
+                   {static_cast<double>(in_data->output_origin_x),
+                    static_cast<double>(in_data->output_origin_y)});
     RenderWorlds(&params[Input]->u.ld, *output, in_data->output_origin_x, in_data->output_origin_y,
                  0, 0, PF_WORLD_IS_DEEP(output) ? stroke::PixelFormat::Argb16
                                                 : stroke::PixelFormat::Argb8, settings);

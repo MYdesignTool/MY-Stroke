@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.21)
 
-project(MYStroke VERSION 1.2.0 LANGUAGES CXX)
+project(MYStroke VERSION 1.3.0 LANGUAGES CXX)
 
 option(CONTOUR_BUILD_PLUGIN "Build the After Effects plug-in" ON)
 set(AE_SDK_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/May2023_AfterEffectsSDK"

@@ -9,6 +9,7 @@
 #include <random>
 #include <stdexcept>
 #include <type_traits>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -273,13 +274,15 @@ void TestGradientAndSourceColor()
     settings.width = 4.0f;
     settings.gradientStart = {1.0f, 0.0f, 0.0f};
     settings.gradientEnd = {0.0f, 0.0f, 1.0f};
+    settings.gradientStartPoint = {-17.0, 99.0};
+    settings.gradientEndPoint = {8.25, -12.0};
+    settings.gradientStartOpacity = 0.0f;
+    settings.gradientEndOpacity = 0.0f;
 
     settings.fillMode = stroke::FillMode::DistanceGradient;
     stroke::RenderStroke(source.Input(), output.Output(), settings);
-    Check(Near(output.At(3, 5)[1], 0.875f) && Near(output.At(3, 5)[3], 0.125f), "Distance gradient was nonlinear");
-    settings.fillMode = stroke::FillMode::SlopeGradient;
-    stroke::RenderStroke(source.Input(), output.Output(), settings);
-    Check(Near(output.At(3, 5)[3], 0.04296875f), "Slope gradient did not ease near its start");
+    Check(output.At(3, 5) == Image<float>::Pixel{1.0f, 0.875f, 0.0f, 0.125f},
+          "Distance gradient was nonlinear or used the point controls");
     settings.fillMode = stroke::FillMode::SourceColor;
     stroke::RenderStroke(source.Input(), output.Output(), settings);
     Check(output.At(3, 5) == Image<float>::Pixel{1.0f, 1.5f, -0.375f, 0.0f}, "Straight HDR source color was altered");
@@ -289,6 +292,58 @@ void TestGradientAndSourceColor()
     source16.At(0, 0) = {24576, 12288, 24576, 0};
     stroke::RenderStroke(source16.Input(), output16.Output(), settings);
     Check(output16.At(1, 0) == Image<std::uint16_t>::Pixel{32768, 12288, 24576, 0}, "16 bpc straight source color was altered");
+}
+
+void TestPointGradient()
+{
+    Image<float> source(7, -4, 4, 2);
+    Image<float> output(5, -8, 11, 9);
+    source.At(8, -4) = {0.25f, 0.0f, 1.0f, 0.0f};
+    source.At(10, -4) = {1.0f, 0.0f, 0.0f, 0.0f};
+    auto settings = OnePixelStroke();
+    settings.fillMode = stroke::FillMode::PointGradient;
+    settings.width = 16.0f;
+    settings.opacity = 0.5f;
+    settings.gradientStart = {1.0f, 0.0f, 0.0f};
+    settings.gradientEnd = {0.0f, 0.0f, 1.0f};
+    settings.gradientStartPoint = {8.5, -3.5};
+    settings.gradientEndPoint = {12.5, -3.5};
+    settings.gradientStartOpacity = 0.2f;
+    settings.gradientEndOpacity = 1.0f;
+
+    const auto checkStroke = [&](int x, int y, float alpha, float red, float blue, const char* message) {
+        const auto pixel = output.At(x, y);
+        Check(Near(pixel[0], alpha) && Near(pixel[1], red) && Near(pixel[2], 0.0f) && Near(pixel[3], blue), message);
+    };
+    stroke::RenderStroke(source.Input(), output.Output(), settings);
+    checkStroke(6, -4, 0.1f, 1.0f, 0.0f, "Point gradient did not clamp before the start point");
+    checkStroke(9, -4, 0.2f, 0.75f, 0.25f, "Point gradient did not use the pixel center and interpolate opacity");
+    checkStroke(10, -3, 0.3f, 0.5f, 0.5f, "Point gradient did not preserve a horizontal gradient across rows");
+    checkStroke(14, -4, 0.5f, 0.0f, 1.0f, "Point gradient did not clamp past the end point outside the input world");
+    const auto covered = output.At(8, -4);
+    Check(Near(covered[0], 0.325f) && Near(covered[0] * covered[1], 0.075f) &&
+          Near(covered[0] * covered[2], 0.25f), "Point opacity was not applied before straight-alpha compositing");
+
+    std::swap(settings.gradientStartPoint, settings.gradientEndPoint);
+    stroke::RenderStroke(source.Input(), output.Output(), settings);
+    checkStroke(9, -4, 0.4f, 0.25f, 0.75f, "Reversing the points did not reverse the gradient");
+
+    std::swap(settings.gradientStartPoint, settings.gradientEndPoint);
+    settings.width = 0.5f;
+    stroke::RenderStroke(source.Input(), output.Output(), settings);
+    checkStroke(11, -4, 0.2f, 0.25f, 0.75f, "Point opacity ignored fractional stroke coverage");
+
+    settings.width = 16.0f;
+    settings.gradientEndPoint = {12.5, 0.5};
+    settings.gradientPixelSizeX = 2.0;
+    settings.pixelSizeX = 3.0f;
+    settings.pixelSizeY = 0.5f;
+    stroke::RenderStroke(source.Input(), output.Output(), settings);
+    checkStroke(12, -4, 0.42f, 0.2f, 0.8f, "Diagonal point gradient projection used the stroke scale or ignored anisotropy");
+
+    settings.gradientEndPoint = settings.gradientStartPoint;
+    stroke::RenderStroke(source.Input(), output.Output(), settings);
+    checkStroke(12, -4, 0.1f, 1.0f, 0.0f, "Coincident points did not keep the start stop");
 }
 
 void TestPassThroughAndEmpty()
@@ -394,10 +449,18 @@ void TestTiledRendering()
     settings.feather = 1.7f;
     settings.pixelSizeX = 0.9f;
     settings.pixelSizeY = 1.3f;
-    settings.fillMode = stroke::FillMode::SourceColor;
+    settings.gradientStartPoint = {10.5, -14.25};
+    settings.gradientEndPoint = {44.5, 9.75};
+    settings.gradientStartOpacity = 0.2f;
+    settings.gradientEndOpacity = 0.8f;
+    settings.gradientPixelSizeY = 2.0;
     const auto padX = stroke::Padding(settings, settings.pixelSizeX);
     const auto padY = stroke::Padding(settings, settings.pixelSizeY);
-    for (const bool square : {false, true}) {
+    for (const auto& [mode, square] : {std::pair{stroke::FillMode::SourceColor, false},
+                                     std::pair{stroke::FillMode::SourceColor, true},
+                                     std::pair{stroke::FillMode::PointGradient, false},
+                                     std::pair{stroke::FillMode::PointGradient, true}}) {
+        settings.fillMode = mode;
         settings.squareCorners = square;
         stroke::RenderStroke(source.Input(), full.Output(), settings);
         for (int y = tiled.y; y < tiled.y + tiled.height; y += 4) {
@@ -458,6 +521,7 @@ int main()
         TestNativeAndMagnifiedCoverage();
         TestSharpenedSourceAlpha();
         TestGradientAndSourceColor();
+        TestPointGradient();
         TestPassThroughAndEmpty();
         TestNearestSeeds();
         TestTiledRendering();

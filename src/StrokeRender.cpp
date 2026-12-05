@@ -51,9 +51,9 @@ double Positive(double value)
     return std::isfinite(value) && value > 0.0 ? value : 0.0;
 }
 
-double PixelSize(float value)
+double PixelSize(double value)
 {
-    return std::isfinite(value) && value > 0.0f ? value : 1.0;
+    return std::isfinite(value) && value > 0.0 ? value : 1.0;
 }
 
 double Unit(double value)
@@ -300,15 +300,46 @@ Color Mix(const Color& first, const Color& second, double fraction)
     return {mix(first.red, second.red), mix(first.green, second.green), mix(first.blue, second.blue)};
 }
 
+struct GradientAxis {
+    explicit GradientAxis(const Settings& settings)
+        : start(settings.gradientStartPoint), startOpacity(Unit(settings.gradientStartOpacity)),
+          endOpacity(Unit(settings.gradientEndOpacity))
+    {
+        const auto scaleX = PixelSize(settings.gradientPixelSizeX);
+        const auto scaleY = PixelSize(settings.gradientPixelSizeY);
+        const auto x = (settings.gradientEndPoint.x - start.x) * scaleX;
+        const auto y = (settings.gradientEndPoint.y - start.y) * scaleY;
+        const auto lengthSquared = x * x + y * y;
+        if (lengthSquared > 0.0 && std::isfinite(lengthSquared)) {
+            projection = {(x / lengthSquared) * scaleX, (y / lengthSquared) * scaleY};
+        }
+    }
+
+    double Fraction(Coordinate x, Coordinate y) const
+    {
+        return Unit((static_cast<double>(x) + 0.5 - start.x) * projection.x
+                  + (static_cast<double>(y) + 0.5 - start.y) * projection.y);
+    }
+
+    double Opacity(double fraction) const
+    {
+        return startOpacity * (1.0 - fraction) + endOpacity * fraction;
+    }
+
+    Point start;
+    Point projection{0.0, 0.0};
+    double startOpacity;
+    double endOpacity;
+};
+
 template<typename Channel>
 Color FillColor(const Settings& settings, const ConstImageView& source, const Candidate& nearest,
                 double fraction)
 {
     switch (settings.fillMode) {
     case FillMode::DistanceGradient:
+    case FillMode::PointGradient:
         return Mix(settings.gradientStart, settings.gradientEnd, fraction);
-    case FillMode::SlopeGradient:
-        return Mix(settings.gradientStart, settings.gradientEnd, SmoothStep(fraction));
     case FillMode::SourceColor: {
         const auto x = static_cast<Coordinate>(source.originX) + nearest.column;
         const auto pixel = ReadPixel<Channel>(PixelAt<Channel>(source, x, nearest.row));
@@ -435,7 +466,8 @@ double StrokeCoverage(double x, double y, double scaleX, double scaleY,
 
 template<typename Channel, bool Square>
 void CompositeStroke(const Settings& settings, const ConstImageView& source, std::byte* address,
-                     const Candidate& seed, Coordinate y, double scaleX, double scaleY,
+                     const Candidate& seed, const GradientAxis& gradient, Coordinate x, Coordinate y,
+                     double scaleX, double scaleY,
                      double width, double feather, double opacity)
 {
     auto pixel = ReadPixel<Channel>(address);
@@ -446,7 +478,13 @@ void CompositeStroke(const Settings& settings, const ConstImageView& source, std
 
     const auto vertical = std::abs(static_cast<double>(y - seed.row)) * scaleY;
     const auto coverage = StrokeCoverage<Square>(seed.horizontal, vertical, scaleX, scaleY, width, feather);
-    const auto strokeAlpha = (1.0 - alpha) * opacity * coverage;
+    if (coverage <= 0.0) {
+        return;
+    }
+    const auto pointGradient = settings.fillMode == FillMode::PointGradient;
+    auto fraction = pointGradient ? gradient.Fraction(x, y) : 0.0;
+    const auto fillOpacity = pointGradient ? gradient.Opacity(fraction) : 1.0;
+    const auto strokeAlpha = (1.0 - alpha) * opacity * coverage * fillOpacity;
     if (strokeAlpha <= 0.0) {
         return;
     }
@@ -456,9 +494,11 @@ void CompositeStroke(const Settings& settings, const ConstImageView& source, std
         return;
     }
 
-    const auto distance = EdgeDistance<Square>(std::max(0.0, seed.horizontal - scaleX * 0.5),
-                                               std::max(0.0, vertical - scaleY * 0.5));
-    const auto fraction = Unit(distance / width);
+    if (settings.fillMode == FillMode::DistanceGradient) {
+        const auto distance = EdgeDistance<Square>(std::max(0.0, seed.horizontal - scaleX * 0.5),
+                                                   std::max(0.0, vertical - scaleY * 0.5));
+        fraction = Unit(distance / width);
+    }
     const auto color = FillColor<Channel>(settings, source, seed, fraction);
     const auto composite = [&](Channel channel, float value) {
         const auto original = alpha > 0.0 ? Decode(channel) * alpha : 0.0;
@@ -522,6 +562,7 @@ void Render(const ConstImageView& source, const ImageView& destination, const Se
     const auto scaleX = PixelSize(settings.pixelSizeX);
     const auto scaleY = PixelSize(settings.pixelSizeY);
     const auto feather = Positive(settings.feather);
+    const GradientAxis gradient(settings);
     std::vector<Candidate> envelope;
     envelope.reserve(rows);
     for (auto left = output.left; left < output.right; left += static_cast<Coordinate>(bandWidth)) {
@@ -567,7 +608,8 @@ void Render(const ConstImageView& source, const ImageView& destination, const Se
                 const auto bottom = std::min(end, candidate.row + padY + 1);
                 for (auto y = top; y < bottom; ++y) {
                     CompositeStroke<Channel, Square>(settings, source, PixelAt<Channel>(destination, x, y),
-                                                      candidate, y, scaleX, scaleY, width, feather, opacity);
+                                                      candidate, gradient, x, y, scaleX, scaleY, width, feather,
+                                                      opacity);
                 }
             }
         }

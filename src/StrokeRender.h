@@ -26,12 +26,17 @@ struct ImageView {
     PixelFormat format = PixelFormat::Argb8;
 };
 
-enum class FillMode { Solid = 1, DistanceGradient, SlopeGradient, SourceColor };
+enum class FillMode { Solid = 1, DistanceGradient = 2, PointGradient = 3, SourceColor = 4 };
 
 struct Color {
     float red;
     float green;
     float blue;
+};
+
+struct Point {
+    double x;
+    double y;
 };
 
 struct Settings {
@@ -47,6 +52,14 @@ struct Settings {
     Color solidColor{1.0f, 1.0f, 1.0f};
     Color gradientStart{1.0f, 1.0f, 1.0f};
     Color gradientEnd{0.0f, 0.0f, 0.0f};
+    // Point controls and image origins share render coordinates. Samples are at pixel centers.
+    Point gradientStartPoint{0.0, 0.0};
+    Point gradientEndPoint{1.0, 0.0};
+    float gradientStartOpacity = 1.0f;
+    float gradientEndOpacity = 1.0f;
+    // Pixel aspect ratio and resolution, independent of visual stroke-width compensation.
+    double gradientPixelSizeX = 1.0;
+    double gradientPixelSizeY = 1.0;
 };
 
 // Width and feather are in the same units as the size of one rendered pixel.
