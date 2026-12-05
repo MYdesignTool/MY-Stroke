@@ -1,0 +1,491 @@
+#include "AEConfig.h"
+#include "AE_Effect.h"
+#include "AE_EffectCBSuites.h"
+#include "AE_EffectSuites.h"
+#include "AE_GeneralPlug.h"
+#include "AE_Macros.h"
+#include "Param_Utils.h"
+#include "entry.h"
+
+#include "StrokeConfig.h"
+#include "StrokeRender.h"
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstdio>
+#include <limits>
+#include <memory>
+#include <new>
+#include <stdexcept>
+
+#include <Windows.h>
+
+namespace {
+
+enum ParamIndex {
+    Input,
+    Mode,
+    Width,
+    SolidColor,
+    AlphaThreshold,
+    Feather,
+    Opacity,
+    GradientGroup,
+    GradientStart,
+    GradientEnd,
+    GradientGroupEnd,
+    SquareCorners,
+    VisualWidth,
+    ParamCount,
+};
+
+// These IDs are part of the settings saved in After Effects projects.
+enum ParamId {
+    ModeId = 1,
+    WidthId = 2,
+    SolidColorId = 3,
+    AlphaThresholdId = 4,
+    FeatherId = 5,
+    OpacityId = 6,
+    GradientGroupId = 7,
+    GradientStartId = 8,
+    GradientEndId = 9,
+    GradientGroupEndId = 10,
+    SquareCornersId = 11,
+    VisualWidthId = 12,
+};
+
+constexpr A_long kInputCheckout = 0;
+constexpr float kMinVisualScale = 0.05f;
+
+// Native effect controls in this SDK take platform-encoded narrow strings.
+bool ChineseControls()
+{
+    return GetACP() == 936 ||
+           (GetACP() == CP_UTF8 && PRIMARYLANGID(GetSystemDefaultLangID()) == LANG_CHINESE);
+}
+
+struct UiLabel {
+    std::array<char, 96> translated{};
+    const char* english;
+
+    UiLabel(const char* fallback, const wchar_t* simplified) : english(fallback)
+    {
+        if (ChineseControls()) {
+            WideCharToMultiByte(CP_ACP, 0, simplified, -1, translated.data(),
+                                static_cast<int>(translated.size()), nullptr, nullptr);
+        }
+    }
+
+    const char* Get() const { return translated[0] ? translated.data() : english; }
+};
+
+struct UiLabels {
+    UiLabel mode{"Fill Mode", L"填充模式"};
+    UiLabel modes{"Solid|Distance Gradient|Slope Gradient|Source Color Extension",
+                  L"纯色|距离渐变|梯度渐变|源颜色扩展"};
+    UiLabel width{"Stroke Width", L"描边粗细"};
+    UiLabel solidColor{"Stroke Color", L"描边颜色"};
+    UiLabel threshold{"Alpha Threshold", L"Alpha 阈值"};
+    UiLabel feather{"Stroke Feather", L"描边羽化"};
+    UiLabel opacity{"Stroke Opacity", L"描边不透明度"};
+    UiLabel gradient{"Gradient Settings", L"渐变设置"};
+    UiLabel start{"Start Color", L"起始颜色"};
+    UiLabel end{"End Color", L"结束颜色"};
+    UiLabel square{"Square Corners", L"方角"};
+    UiLabel useSquare{"Use Square Corners", L"使用方角"};
+    UiLabel visualWidth{"Visual Width", L"视觉粗细"};
+    UiLabel keepVisualWidth{"Keep Visual Width", L"保持视觉粗细"};
+};
+
+const UiLabels& Labels()
+{
+    static const UiLabels labels;
+    return labels;
+}
+
+template<class Suite>
+class ScopedSuite {
+public:
+    ScopedSuite(SPBasicSuite* basic, const char* name, int version)
+        : basic_(basic), name_(name), version_(version)
+    {
+        const void* suite = nullptr;
+        if (basic_ && basic_->AcquireSuite(name_, version_, &suite) == 0) {
+            suite_ = static_cast<const Suite*>(suite);
+        }
+    }
+
+    ~ScopedSuite()
+    {
+        if (suite_) {
+            basic_->ReleaseSuite(name_, version_);
+        }
+    }
+
+    ScopedSuite(const ScopedSuite&) = delete;
+    ScopedSuite& operator=(const ScopedSuite&) = delete;
+    explicit operator bool() const { return suite_ != nullptr; }
+    const Suite* operator->() const { return suite_; }
+
+private:
+    SPBasicSuite* basic_;
+    const char* name_;
+    int version_;
+    const Suite* suite_ = nullptr;
+};
+
+static_assert(STROKE_VERSION == PF_VERSION(1, 1, 0, PF_Stage_RELEASE, 1));
+static_assert(STROKE_OUT_FLAGS == (PF_OutFlag_DEEP_COLOR_AWARE | PF_OutFlag_I_EXPAND_BUFFER));
+static_assert(STROKE_OUT_FLAGS2 ==
+              (PF_OutFlag2_SUPPORTS_SMART_RENDER | PF_OutFlag2_FLOAT_COLOR_AWARE |
+               PF_OutFlag2_SUPPORTS_THREADED_RENDERING | PF_OutFlag2_I_MIX_GUID_DEPENDENCIES |
+               PF_OutFlag2_PARAM_GROUP_START_COLLAPSED_FLAG));
+
+PF_Err ParamsSetup(PF_InData* in_data, PF_OutData* out_data)
+{
+    PF_ParamDef def{};
+    const auto& text = Labels();
+    PF_ADD_POPUPX(text.mode.Get(), 4, 1, text.modes.Get(), 0, ModeId);
+    PF_ADD_FLOAT_SLIDERX(text.width.Get(), 0, 1024, 0, 100, 5,
+                         PF_Precision_TENTHS, 0, 0, WidthId);
+    def = {};
+    PF_ADD_COLOR(text.solidColor.Get(), 255, 255, 255, SolidColorId);
+    PF_ADD_FLOAT_SLIDERX(text.threshold.Get(), 0, 255, 0, 255, 128,
+                         PF_Precision_TENTHS, 0, 0, AlphaThresholdId);
+    PF_ADD_FLOAT_SLIDERX(text.feather.Get(), 0, 512, 0, 50, 1,
+                         PF_Precision_TENTHS, 0, 0, FeatherId);
+    PF_ADD_FLOAT_SLIDERX(text.opacity.Get(), 0, 100, 0, 100, 100,
+                         PF_Precision_TENTHS, PF_ValueDisplayFlag_PERCENT, 0, OpacityId);
+    PF_ADD_TOPICX(text.gradient.Get(), PF_ParamFlag_START_COLLAPSED, GradientGroupId);
+    def = {};
+    PF_ADD_COLOR(text.start.Get(), 255, 255, 255, GradientStartId);
+    def = {};
+    PF_ADD_COLOR(text.end.Get(), 0, 0, 0, GradientEndId);
+    def = {};
+    PF_END_TOPIC(GradientGroupEndId);
+    def = {};
+    PF_ADD_CHECKBOX(text.square.Get(), text.useSquare.Get(), FALSE, 0, SquareCornersId);
+    def = {};
+    PF_ADD_CHECKBOX(text.visualWidth.Get(), text.keepVisualWidth.Get(), FALSE, 0, VisualWidthId);
+    out_data->num_params = ParamCount;
+    return PF_Err_NONE;
+}
+
+float Ratio(PF_RationalScale value)
+{
+    return value.num > 0 && value.den > 0
+        ? static_cast<float>(value.num) / static_cast<float>(value.den)
+        : 1.0f;
+}
+
+std::array<float, 2> LayerScale(PF_InData* in_data)
+{
+    const std::array<float, 2> identity{1.0f, 1.0f};
+    ScopedSuite<AEGP_PFInterfaceSuite1> pf(in_data->pica_basicP, kAEGPPFInterfaceSuite,
+                                           kAEGPPFInterfaceSuiteVersion1);
+    ScopedSuite<AEGP_LayerSuite9> layers(in_data->pica_basicP, kAEGPLayerSuite,
+                                        kAEGPLayerSuiteVersion9);
+    AEGP_LayerH layer = nullptr;
+    AEGP_ObjectType type = AEGP_ObjectType_NONE;
+    AEGP_LayerFlags flags = 0;
+    A_Boolean is3D = FALSE;
+    A_Time time{};
+    A_Matrix4 transform{};
+    // Text and shape inputs are continuously rasterized by the host.
+    if (!pf || !layers ||
+        pf->AEGP_GetEffectLayer(in_data->effect_ref, &layer) || !layer ||
+        layers->AEGP_GetLayerObjectType(layer, &type) || type != AEGP_ObjectType_AV ||
+        layers->AEGP_GetLayerFlags(layer, &flags) || (flags & AEGP_LayerFlag_COLLAPSE) ||
+        layers->AEGP_IsLayer3D(layer, &is3D) || is3D ||
+        pf->AEGP_ConvertEffectToCompTime(in_data->effect_ref, in_data->current_time,
+                                         in_data->time_scale, &time) ||
+        layers->AEGP_GetLayerToWorldXform(layer, &time, &transform)) {
+        return identity;
+    }
+
+    std::array<float, 2> scale{};
+    for (std::size_t axis = 0; axis < scale.size(); ++axis) {
+        const auto& basis = transform.mat[axis];
+        const double length = std::hypot(basis[0], basis[1], basis[2]);
+        if (!std::isfinite(length)) {
+            return identity;
+        }
+        scale[axis] = static_cast<float>(std::max<double>(length, kMinVisualScale));
+    }
+    return scale;
+}
+
+stroke::Settings ReadGeometry(PF_InData* in_data, PF_ParamDef* const params[])
+{
+    stroke::Settings settings;
+    settings.width = static_cast<float>(params[Width]->u.fs_d.value);
+    settings.feather = static_cast<float>(params[Feather]->u.fs_d.value);
+    settings.opacity = static_cast<float>(params[Opacity]->u.fs_d.value) / 100.0f;
+    settings.pixelSizeX = Ratio(in_data->pixel_aspect_ratio) / Ratio(in_data->downsample_x);
+    settings.pixelSizeY = 1.0f / Ratio(in_data->downsample_y);
+    if (params[VisualWidth]->u.bd.value && settings.width > 0 && settings.opacity > 0) {
+        const auto scale = LayerScale(in_data);
+        settings.pixelSizeX *= scale[0];
+        settings.pixelSizeY *= scale[1];
+    }
+    return settings;
+}
+
+stroke::Color ReadColor(PF_InData* in_data,
+                        const ScopedSuite<PF_ColorParamSuite1>& colors,
+                        const PF_ParamDef* param)
+{
+    PF_PixelFloat value{};
+    if (colors && !colors->PF_GetFloatingPointColorFromColorDef(in_data->effect_ref, param, &value)) {
+        return {value.red, value.green, value.blue};
+    }
+    const auto& rgb = param->u.cd.value;
+    return {rgb.red / 255.0f, rgb.green / 255.0f, rgb.blue / 255.0f};
+}
+
+void ReadAppearance(PF_InData* in_data, PF_ParamDef* const params[], stroke::Settings& settings)
+{
+    const auto mode = params[Mode]->u.pd.value;
+    if (mode >= 1 && mode <= 4) {
+        settings.fillMode = static_cast<stroke::FillMode>(mode);
+    }
+    settings.alphaThreshold = static_cast<float>(params[AlphaThreshold]->u.fs_d.value);
+    settings.squareCorners = params[SquareCorners]->u.bd.value != 0;
+    if (settings.fillMode == stroke::FillMode::SourceColor) {
+        return;
+    }
+    ScopedSuite<PF_ColorParamSuite1> colors(in_data->pica_basicP, kPFColorParamSuite,
+                                            kPFColorParamSuiteVersion1);
+    if (settings.fillMode == stroke::FillMode::Solid) {
+        settings.solidColor = ReadColor(in_data, colors, params[SolidColor]);
+    } else {
+        settings.gradientStart = ReadColor(in_data, colors, params[GradientStart]);
+        settings.gradientEnd = ReadColor(in_data, colors, params[GradientEnd]);
+    }
+}
+
+bool HasArea(const PF_LRect& rect)
+{
+    return rect.left < rect.right && rect.top < rect.bottom;
+}
+
+PF_LRect Expanded(PF_LRect rect, int x, int y)
+{
+    if (!HasArea(rect)) {
+        return rect;
+    }
+    const auto shift = [](A_long value, int delta) {
+        return static_cast<A_long>(std::clamp<long long>(
+            static_cast<long long>(value) + delta,
+            std::numeric_limits<A_long>::min(), std::numeric_limits<A_long>::max()));
+    };
+    return {shift(rect.left, -x), shift(rect.top, -y),
+            shift(rect.right, x), shift(rect.bottom, y)};
+}
+
+PF_LRect Intersected(const PF_LRect& a, const PF_LRect& b)
+{
+    const PF_LRect result{std::max(a.left, b.left), std::max(a.top, b.top),
+                          std::min(a.right, b.right), std::min(a.bottom, b.bottom)};
+    return HasArea(result) ? result : PF_LRect{};
+}
+
+void DeleteSettings(void* data)
+{
+    delete static_cast<stroke::Settings*>(data);
+}
+
+PF_Err PreRender(PF_InData* in_data, PF_PreRenderExtra* extra)
+{
+    constexpr ParamIndex renderParams[] = {
+        Mode, Width, SolidColor, AlphaThreshold, Feather, Opacity,
+        GradientStart, GradientEnd, SquareCorners, VisualWidth,
+    };
+    std::array<PF_ParamDef, ParamCount> values{};
+    std::array<PF_ParamDef*, ParamCount> params{};
+    for (const auto index : renderParams) {
+        params[index] = &values[index];
+        const PF_Err err = PF_CHECKOUT_PARAM(in_data, index, in_data->current_time,
+                                             in_data->time_step, in_data->time_scale, params[index]);
+        if (err) {
+            return err;
+        }
+    }
+    // After Effects checks in parameters checked out during Smart Pre-Render.
+    auto data = std::make_unique<stroke::Settings>(ReadGeometry(in_data, params.data()));
+    auto& settings = *data;
+    ReadAppearance(in_data, params.data(), settings);
+    if (extra->cb->GuidMixInPtr) {
+        // AE requires a contribution on every pre-render when GUID mixing is enabled.
+        const float pixelSize[] = {settings.pixelSizeX, settings.pixelSizeY};
+        const PF_Err err = extra->cb->GuidMixInPtr(in_data->effect_ref, sizeof(pixelSize), pixelSize);
+        if (err) {
+            return err;
+        }
+    }
+
+    const int padX = stroke::Padding(settings, settings.pixelSizeX);
+    const int padY = stroke::Padding(settings, settings.pixelSizeY);
+    PF_RenderRequest request = extra->input->output_request;
+    request.rect = Expanded(request.rect, padX, padY);
+    request.channel_mask |= PF_ChannelMask_ARGB;
+    request.field = PF_Field_FRAME;
+
+    PF_CheckoutResult input{};
+    const PF_Err err = extra->cb->checkout_layer(in_data->effect_ref, Input, kInputCheckout,
+                                                &request, in_data->current_time,
+                                                in_data->time_step, in_data->time_scale, &input);
+    if (err) {
+        return err;
+    }
+    auto& output = *extra->output;
+    const auto expandedResult = Expanded(input.result_rect, padX, padY);
+    const auto& inputBounds = input.max_result_rect;
+    const auto& available = input.result_rect;
+    const bool hasAllInput = HasArea(inputBounds) &&
+                             available.left <= inputBounds.left && available.top <= inputBounds.top &&
+                             available.right >= inputBounds.right && available.bottom >= inputBounds.bottom;
+    // When every source pixel is available, return the full outline beyond the layer bounds.
+    if ((padX || padY) && hasAllInput && HasArea(extra->input->output_request.rect)) {
+        output.result_rect = expandedResult;
+        output.flags |= PF_RenderOutputFlag_RETURNS_EXTRA_PIXELS;
+    } else {
+        output.result_rect = Intersected(extra->input->output_request.rect, expandedResult);
+    }
+    output.max_result_rect = Expanded(input.max_result_rect, padX, padY);
+    output.solid = !padX && !padY && input.solid;
+    output.pre_render_data = data.release();
+    output.delete_pre_render_data_func = DeleteSettings;
+    return PF_Err_NONE;
+}
+
+stroke::PixelFormat PixelFormat(short bitDepth)
+{
+    switch (bitDepth) {
+        case 8: return stroke::PixelFormat::Argb8;
+        case 16: return stroke::PixelFormat::Argb16;
+        case 32: return stroke::PixelFormat::Argb32f;
+        default: throw static_cast<PF_Err>(PF_Err_BAD_CALLBACK_PARAM);
+    }
+}
+
+void RenderWorlds(const PF_EffectWorld* input, PF_EffectWorld& output,
+                  int inputX, int inputY, int outputX, int outputY,
+                  stroke::PixelFormat format, const stroke::Settings& settings)
+{
+    stroke::ConstImageView source{};
+    source.format = format;
+    if (input) {
+        source = {input->data, input->rowbytes, input->width, input->height, inputX, inputY, format};
+    }
+    const stroke::ImageView destination{output.data, output.rowbytes, output.width, output.height,
+                                         outputX, outputY, format};
+    stroke::RenderStroke(source, destination, settings);
+}
+
+PF_Err SmartRender(PF_InData* in_data, PF_SmartRenderExtra* extra)
+{
+    const auto* settings = static_cast<const stroke::Settings*>(extra->input->pre_render_data);
+    if (!settings) {
+        return PF_Err_BAD_CALLBACK_PARAM;
+    }
+    PF_EffectWorld* input = nullptr;
+    PF_Err err = extra->cb->checkout_layer_pixels(in_data->effect_ref, kInputCheckout, &input);
+    if (err) {
+        return err;
+    }
+    PF_EffectWorld* output = nullptr;
+    err = extra->cb->checkout_output(in_data->effect_ref, &output);
+    if (!err && output) {
+        RenderWorlds(input, *output, input ? input->origin_x : 0, input ? input->origin_y : 0,
+                     output->origin_x, output->origin_y,
+                     PixelFormat(extra->input->bitdepth), *settings);
+    }
+    // The host automatically releases checked-out pixels when this selector returns.
+    return err;
+}
+
+PF_Err FrameSetup(PF_InData* in_data, PF_OutData* out_data, PF_ParamDef* params[])
+{
+    const auto settings = ReadGeometry(in_data, params);
+    const int padX = stroke::Padding(settings, settings.pixelSizeX);
+    const int padY = stroke::Padding(settings, settings.pixelSizeY);
+    const auto& input = params[Input]->u.ld;
+    const auto width = input.width + 2LL * padX;
+    const auto height = input.height + 2LL * padY;
+    if (width > std::numeric_limits<A_long>::max() || height > std::numeric_limits<A_long>::max()) {
+        return PF_Err_OUT_OF_MEMORY;
+    }
+    out_data->width = static_cast<A_long>(width);
+    out_data->height = static_cast<A_long>(height);
+    out_data->origin.h = padX;
+    out_data->origin.v = padY;
+    return PF_Err_NONE;
+}
+
+PF_Err Render(PF_InData* in_data, PF_ParamDef* params[], PF_EffectWorld* output)
+{
+    auto settings = ReadGeometry(in_data, params);
+    ReadAppearance(in_data, params, settings);
+    RenderWorlds(&params[Input]->u.ld, *output, in_data->output_origin_x, in_data->output_origin_y,
+                 0, 0, PF_WORLD_IS_DEEP(output) ? stroke::PixelFormat::Argb16
+                                                : stroke::PixelFormat::Argb8, settings);
+    return PF_Err_NONE;
+}
+
+}  // namespace
+
+extern "C" DllExport PF_Err PluginDataEntryFunction(
+    PF_PluginDataPtr inPtr, PF_PluginDataCB inPluginDataCallBackPtr,
+    SPBasicSuite*, const char*, const char*)
+{
+    return inPluginDataCallBackPtr(inPtr,
+                                  reinterpret_cast<const A_u_char*>(STROKE_DISPLAY_NAME),
+                                  reinterpret_cast<const A_u_char*>(STROKE_MATCH_NAME),
+                                  reinterpret_cast<const A_u_char*>(STROKE_CATEGORY),
+                                  reinterpret_cast<const A_u_char*>(STROKE_ENTRY_POINT_NAME),
+                                  'eFKT', STROKE_PF_API_VERSION, STROKE_PF_API_SUBVERSION,
+                                  STROKE_RESERVED_INFO);
+}
+
+extern "C" DllExport PF_Err EffectMain(
+    PF_Cmd cmd, PF_InData* in_data, PF_OutData* out_data, PF_ParamDef* params[],
+    PF_LayerDef* output, void* extra)
+{
+    try {
+        switch (cmd) {
+            case PF_Cmd_ABOUT:
+                std::snprintf(out_data->return_msg, sizeof(out_data->return_msg),
+                              "%s v%s\rAlpha-based outer stroke.", STROKE_DISPLAY_NAME,
+                              STROKE_VERSION_TEXT);
+                return PF_Err_NONE;
+            case PF_Cmd_GLOBAL_SETUP:
+                out_data->my_version = STROKE_VERSION;
+                out_data->out_flags = STROKE_OUT_FLAGS;
+                out_data->out_flags2 = STROKE_OUT_FLAGS2;
+                return PF_Err_NONE;
+            case PF_Cmd_PARAMS_SETUP:
+                return ParamsSetup(in_data, out_data);
+            case PF_Cmd_SMART_PRE_RENDER:
+                return PreRender(in_data, static_cast<PF_PreRenderExtra*>(extra));
+            case PF_Cmd_SMART_RENDER:
+                return SmartRender(in_data, static_cast<PF_SmartRenderExtra*>(extra));
+            case PF_Cmd_FRAME_SETUP:
+                return FrameSetup(in_data, out_data, params);
+            case PF_Cmd_RENDER:
+                return Render(in_data, params, output);
+            default:
+                return PF_Err_NONE;
+        }
+    } catch (const PF_Err& err) {
+        return err;
+    } catch (const std::bad_alloc&) {
+        return PF_Err_OUT_OF_MEMORY;
+    } catch (const std::length_error&) {
+        return PF_Err_OUT_OF_MEMORY;
+    } catch (...) {
+        return PF_Err_INTERNAL_STRUCT_DAMAGED;
+    }
+}

@@ -1,0 +1,14 @@
+/*AfterEffectsSDK*/
+/*AfterEffectsSDK*.zip
+/build/
+/cmake-build-*/
+/out/
+/dist/
+/release/
+/renders/
+/.vs/
+/CMakeUserPresets.json
+*.aex
+*.aep
+*.aepx
+Adobe After Effects Auto-Save/
