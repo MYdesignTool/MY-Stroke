@@ -43,6 +43,7 @@ struct Settings {
     float pixelSizeX = 1.0f;
     float pixelSizeY = 1.0f;
     bool squareCorners = false;
+    bool sharpenSourceAlpha = false;
     Color solidColor{1.0f, 1.0f, 1.0f};
     Color gradientStart{1.0f, 1.0f, 1.0f};
     Color gradientEnd{0.0f, 0.0f, 0.0f};

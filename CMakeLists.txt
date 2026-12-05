@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.21)
 
-project(MYStroke VERSION 1.1.0 LANGUAGES CXX)
+project(MYStroke VERSION 1.2.0 LANGUAGES CXX)
 
 option(CONTOUR_BUILD_PLUGIN "Build the After Effects plug-in" ON)
 set(AE_SDK_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/May2023_AfterEffectsSDK"
@@ -50,8 +50,22 @@ if(CONTOUR_BUILD_PLUGIN)
         COMMENT "Generating the Adobe PiPL resource"
         VERBATIM)
 
-    add_library(MYStroke MODULE src/StrokeEffect.cpp "${pipl_resource}")
+    set(composition_script "${CMAKE_CURRENT_SOURCE_DIR}/scripts/MY Stroke - Composition Pixels.jsx")
+    set(composition_script_header "${CMAKE_CURRENT_BINARY_DIR}/CompositionPixelsScript.h")
+    set(script_embedder "${CMAKE_CURRENT_SOURCE_DIR}/cmake/EmbedCompositionScript.cmake")
+    add_custom_command(
+        OUTPUT "${composition_script_header}"
+        COMMAND "${CMAKE_COMMAND}"
+            "-DINPUT=${composition_script}"
+            "-DOUTPUT=${composition_script_header}"
+            -P "${script_embedder}"
+        DEPENDS "${composition_script}" "${script_embedder}"
+        COMMENT "Embedding the Composition Pixels script"
+        VERBATIM)
+
+    add_library(MYStroke MODULE src/StrokeEffect.cpp "${pipl_resource}" "${composition_script_header}")
     target_link_libraries(MYStroke PRIVATE StrokeRender)
+    target_include_directories(MYStroke PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
     target_include_directories(MYStroke SYSTEM PRIVATE
         "${ae_examples}/Headers" "${ae_examples}/Headers/SP"
         "${ae_examples}/Headers/Win" "${ae_examples}/Util")

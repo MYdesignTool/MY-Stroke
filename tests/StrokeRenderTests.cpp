@@ -189,6 +189,81 @@ void TestNativeAndMagnifiedCoverage()
           "Subpixel feather either disappeared or exceeded its geometric support");
 }
 
+void TestSharpenedSourceAlpha()
+{
+    Image<float> source(-26, 3, 80, 1);
+    Image<float> normal(-110, 3, 160, 1);
+    Image<float> sharpened(normal.x, normal.y, normal.width, normal.height);
+    for (int x = source.x; x < source.x + source.width; ++x) {
+        const auto alpha = std::clamp(0.5f + static_cast<float>(x) / 50.0f, 0.0f, 1.0f);
+        source.At(x, 3) = {alpha, 1.0f, 0.0f, 0.0f};
+    }
+
+    auto settings = OnePixelStroke();
+    settings.width = 100.0f;
+    settings.feather = 1.0f;
+    stroke::RenderStroke(source.Input(), normal.Output(), settings);
+    settings.sharpenSourceAlpha = true;
+    stroke::RenderStroke(source.Input(), sharpened.Output(), settings);
+
+    const auto edge = [](const Image<float>& image, float level) {
+        auto first = image.x + image.width;
+        auto last = image.x - 1;
+        for (int x = image.x; x < image.x + image.width; ++x) {
+            const auto& pixel = image.At(x, 3);
+            if (pixel[0] * pixel[2] >= level) {
+                first = std::min(first, x);
+                last = x;
+            }
+        }
+        return std::array<int, 2>{first, last};
+    };
+    const auto original10 = edge(normal, 0.1f);
+    const auto original90 = edge(normal, 0.9f);
+    const auto sharpened10 = edge(sharpened, 0.1f);
+    const auto sharpened50 = edge(sharpened, 0.5f);
+    const auto sharpened90 = edge(sharpened, 0.9f);
+    Check(original10[1] - original90[1] == 40, "Default source alpha ramp was altered");
+    Check(sharpened90[0] - sharpened10[0] == 1, "Source sharpening changed the outer feather");
+    Check(sharpened10[1] - sharpened90[1] == 1, "Source sharpening did not restore the inner edge");
+    Check(sharpened50[1] - sharpened50[0] == 100, "Source sharpening changed the visual stroke width");
+
+    // The pass also reconstructs pixels beyond the stroke's active seed range.
+    settings.width = 1.0f;
+    stroke::RenderStroke(source.Input(), sharpened.Output(), settings);
+    Check(sharpened.At(-16, 3) == Image<float>::Pixel{0.0f, 1.0f, 0.0f, 0.0f},
+          "No-coverage alpha reconstruction changed source RGB or left a broad halo");
+    const auto pad = stroke::Padding(settings, settings.pixelSizeX);
+    Check(pad >= 1, "Source sharpening requires at least a one-pixel checkout margin");
+    Image<float> tile(-17, 3, 11, 1);
+    stroke::RenderStroke(source.Input(tile.x - pad, 3, tile.x + tile.width + pad, 4),
+                         tile.Output(), settings);
+    for (int x = tile.x; x < tile.x + tile.width; ++x) {
+        Check(sharpened.At(x, 3) == tile.At(x, 3), "Source alpha reconstruction differed at a tile edge");
+    }
+
+    Image<float> native(0, 3, 7, 1);
+    Image<float> nativeDefault(0, 3, 7, 1);
+    Image<float> nativeSharpened(0, 3, 7, 1);
+    const float inputAlpha[] = {0.0f, 0.5f, 1.0f, 0.75f, 0.75f, 0.75f, 0.75f};
+    for (int x = 0; x < native.width; ++x) {
+        native.At(x, 3) = {inputAlpha[x], 1.25f, 0.0f, -0.3f};
+    }
+    stroke::RenderStroke(native.Input(), nativeSharpened.Output(), settings);
+    settings.sharpenSourceAlpha = false;
+    stroke::RenderStroke(native.Input(), nativeDefault.Output(), settings);
+    Check(nativeSharpened.pixels == nativeDefault.pixels, "Sharpening changed native or flat-alpha input");
+
+    settings.sharpenSourceAlpha = true;
+    settings.width = 0.0f;
+    stroke::RenderStroke(source.Input(), sharpened.Output(), settings);
+    Check(sharpened.At(-16, 3) == source.At(-16, 3), "Zero width did not bypass source sharpening");
+    settings.width = 100.0f;
+    settings.opacity = 0.0f;
+    stroke::RenderStroke(source.Input(), sharpened.Output(), settings);
+    Check(sharpened.At(-16, 3) == source.At(-16, 3), "Zero opacity did not bypass source sharpening");
+}
+
 void TestGradientAndSourceColor()
 {
     Image<float> source(2, 5, 1, 1);
@@ -381,6 +456,7 @@ int main()
         TestStraightAlphaOnPartialPixels();
         TestCornersFeatherAndPixelSize();
         TestNativeAndMagnifiedCoverage();
+        TestSharpenedSourceAlpha();
         TestGradientAndSourceColor();
         TestPassThroughAndEmpty();
         TestNearestSeeds();

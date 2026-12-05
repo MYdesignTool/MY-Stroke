@@ -140,6 +140,51 @@ void CopyOriginal(const ConstImageView& source, const ImageView& destination,
     }
 }
 
+template<typename Channel>
+double SourceAlpha(const ConstImageView& source, const Rect& bounds, Coordinate x, Coordinate y)
+{
+    if (x < bounds.left || x >= bounds.right || y < bounds.top || y >= bounds.bottom) {
+        return 0.0;
+    }
+    return Unit(ReadAlpha<Channel>(PixelAt<Channel>(source, x, y)));
+}
+
+double RampSlope(double before, double center, double after)
+{
+    // A single discontinuity or the edge of a flat translucent region is not a ramp.
+    if ((before < center && center < after) || (after < center && center < before)) {
+        return std::abs(after - before) * 0.5;
+    }
+    return 0.0;
+}
+
+template<typename Channel>
+void SharpenSourceAlpha(const ConstImageView& source, const ImageView& destination,
+                        const Rect& sourceBounds, const Rect& outputBounds, double threshold)
+{
+    const auto overlap = Intersect(sourceBounds, outputBounds);
+    // Leave native one- and two-pixel antialiasing in place.
+    constexpr double maxRampSlope = 0.25;
+    for (auto y = overlap.top; y < overlap.bottom; ++y) {
+        for (auto x = overlap.left; x < overlap.right; ++x) {
+            auto* address = PixelAt<Channel>(destination, x, y);
+            const auto original = ReadAlpha<Channel>(address);
+            if (!(original > 0.0 && original < 1.0)) {
+                continue;
+            }
+            const auto horizontal = RampSlope(SourceAlpha<Channel>(source, sourceBounds, x - 1, y),
+                                              original, SourceAlpha<Channel>(source, sourceBounds, x + 1, y));
+            const auto vertical = RampSlope(SourceAlpha<Channel>(source, sourceBounds, x, y - 1),
+                                            original, SourceAlpha<Channel>(source, sourceBounds, x, y + 1));
+            const auto slope = horizontal + vertical;
+            if (slope > 0.0 && slope < maxRampSlope) {
+                const auto alpha = Encode<Channel>(Unit(0.5 + (original - threshold) / slope));
+                std::memcpy(address, &alpha, sizeof(alpha));
+            }
+        }
+    }
+}
+
 struct RowSeeds {
     Coordinate cursor;
     int previous;
@@ -440,6 +485,10 @@ void Render(const ConstImageView& source, const ImageView& destination, const Se
     if (width == 0.0 || opacity == 0.0 || sourceBounds.Empty()) {
         return;
     }
+    const auto threshold = Unit(settings.alphaThreshold / 255.0);
+    if (settings.sharpenSourceAlpha) {
+        SharpenSourceAlpha<Channel>(source, destination, sourceBounds, outputBounds, threshold);
+    }
 
     const auto padX = Padding(settings, settings.pixelSizeX);
     const auto padY = Padding(settings, settings.pixelSizeY);
@@ -453,7 +502,6 @@ void Render(const ConstImageView& source, const ImageView& destination, const Se
     constexpr std::size_t maxScratchCells = 2 * 1024 * 1024;
     const auto bandWidth = std::min(static_cast<std::size_t>(output.right - output.left),
                                     std::max<std::size_t>(1, maxScratchCells / rows));
-    const auto threshold = Unit(settings.alphaThreshold / 255.0);
     std::vector<RowSeeds> rowSeeds;
     rowSeeds.reserve(rows);
     bool hasSeed = false;

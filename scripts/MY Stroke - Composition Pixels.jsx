@@ -5,6 +5,7 @@
     var compositingGroup = 'ADBE Effect Built In Params';
     var effectOpacity = 'ADBE Effect Mask Opacity';
     var controlIds = ['0001', '0002', '0003', '0004', '0005', '0006', '0008', '0009', '0011', '0012'];
+    var sharpenId = strokeMatch + '-0013';
 
     function require(condition, message) {
         if (!condition) { throw new Error(message); }
@@ -28,11 +29,19 @@
         }
     }
 
-    function getComposition() {
-        var comp = app.project && app.project.activeItem;
+    function getTargetLayer() {
+        var project = app.project;
+        if (typeof myStrokeTargetLayerId !== 'undefined') {
+            var target = project && project.layerByID(myStrokeTargetLayerId);
+            require(target && target.containingComp instanceof CompItem &&
+                (typeof myStrokeTargetCompId === 'undefined' || target.containingComp.id === myStrokeTargetCompId),
+                '找不到这个 MY Stroke 所属的图层。');
+            return target;
+        }
+        var comp = project && project.activeItem;
         require(comp instanceof CompItem && comp.selectedLayers.length === 1,
             '请在合成时间轴中选中一个 2D 栅格素材图层。');
-        return comp;
+        return comp.selectedLayers[0];
     }
 
     function checkLayer(comp, layer) {
@@ -128,6 +137,8 @@
             for (var j = 0; j < controlIds.length; ++j) {
                 result.controls.push(readControl(effect.property(strokeMatch + '-' + controlIds[j])));
             }
+            var sharpen = effect.property(sharpenId);
+            if (sharpen) { result.sharpen = readControl(sharpen); }
             var compositing = effect.property(compositingGroup);
             if (compositing) {
                 var masks = compositing.property('ADBE Effect Mask Parade');
@@ -139,9 +150,18 @@
         return result;
     }
 
-    function applyStroke(outerLayer, existing) {
+    function applyStroke(outerLayer, existing, autoSharpen) {
         var stroke = outerLayer.property(effectGroup).addProperty(strokeMatch);
         require(stroke, '无法把 MY Stroke 添加到预合成外层。');
+        var sharpen = stroke.property(sharpenId);
+        if (sharpen) {
+            var saved = existing && existing.sharpen;
+            if (saved && (saved.value || saved.keys.length)) {
+                writeControl(sharpen, saved);
+            } else if (autoSharpen) {
+                sharpen.setValue(1);
+            }
+        }
         if (!existing) { return; }
         if (existing.name !== 'Contour Studio') { stroke.name = existing.name; }
         for (var i = 0; i < controlIds.length; ++i) {
@@ -153,12 +173,59 @@
         stroke.enabled = existing.enabled;
     }
 
+    function isPlainSource(layer, existing) {
+        var masks = layer.property('ADBE Mask Parade');
+        return (!masks || masks.numProperties === 0) &&
+            layer.property(effectGroup).numProperties === (existing ? 1 : 0) &&
+            !layer.motionBlur && !layer.timeRemapEnabled && !layer.frameBlending && !layer.source.useProxy;
+    }
+
+    function addSolidShape(precomp, layer) {
+        var shape = null;
+        try {
+            shape = precomp.layers.addShape();
+            shape.name = layer.name + ' - MY Stroke Shape';
+            shape.startTime = layer.startTime;
+            shape.inPoint = layer.inPoint;
+            shape.outPoint = layer.outPoint;
+            shape.moveBefore(layer);
+
+            var transform = shape.property('ADBE Transform Group');
+            transform.property('ADBE Anchor Point').setValue([0, 0]);
+            transform.property('ADBE Position').setValue([0, 0]);
+            shape.setParentWithJump(layer);
+            transform.property('ADBE Opacity').expression = 'parent.transform.opacity';
+
+            var source = layer.source;
+            var vectors = shape.property('ADBE Root Vectors Group');
+            var rect = vectors.addProperty('ADBE Vector Shape - Rect');
+            rect.property('ADBE Vector Rect Size').setValue([source.width, source.height]);
+            rect.property('ADBE Vector Rect Position').setValue([source.width / 2, source.height / 2]);
+            var fill = vectors.addProperty('ADBE Vector Graphic - Fill');
+            var color = source.mainSource.color;
+            fill.property('ADBE Vector Fill Color').setValue([color[0], color[1], color[2], 1]);
+
+            layer.enabled = false;
+            return true;
+        } catch (error) {
+            if (shape) { shape.remove(); }
+            return false;
+        }
+    }
+
     var changed = false;
     try {
-        var comp = getComposition();
-        var layer = comp.selectedLayers[0];
+        var layer = getTargetLayer();
+        var comp = layer.containingComp;
         checkLayer(comp, layer);
         var existing = readExistingStroke(layer);
+        var plain = isPlainSource(layer, existing);
+        var mainSource = layer.source.mainSource;
+        var isSolid = mainSource instanceof SolidSource;
+        var opacity = layer.property('ADBE Transform Group').property('ADBE Opacity');
+        var opaque = plain && opacity.numKeys === 0 && opacity.value === 100 &&
+            (isSolid || mainSource.hasAlpha === false || mainSource.alphaMode === AlphaMode.IGNORE);
+        var canUseShape = plain && isSolid && Math.abs(layer.source.pixelAspect - comp.pixelAspect) < 0.000001;
         var index = layer.index;
         var name = layer.name;
         var label = layer.label;
@@ -182,9 +249,11 @@
             precomp.motionBlurAdaptiveSampleLimit = comp.motionBlurAdaptiveSampleLimit;
             precomp.frameBlending = comp.frameBlending;
 
-            applyStroke(outer, existing);
+            var inner = precomp.layer(1);
+            var usedShape = canUseShape && addSolidShape(precomp, inner);
+            applyStroke(outer, existing, opaque && !usedShape);
             if (existing) {
-                precomp.layer(1).property(effectGroup).property(existing.index).remove();
+                inner.property(effectGroup).property(existing.index).remove();
             }
             outer.selected = true;
         } finally {

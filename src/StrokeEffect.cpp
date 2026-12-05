@@ -7,6 +7,7 @@
 #include "Param_Utils.h"
 #include "entry.h"
 
+#include "CompositionPixelsScript.h"
 #include "StrokeConfig.h"
 #include "StrokeRender.h"
 
@@ -17,7 +18,9 @@
 #include <limits>
 #include <memory>
 #include <new>
+#include <optional>
 #include <stdexcept>
+#include <string>
 
 #include <Windows.h>
 
@@ -37,6 +40,8 @@ enum ParamIndex {
     GradientGroupEnd,
     SquareCorners,
     VisualWidth,
+    SharpenAlpha,
+    ConvertToCompositionPixels,
     ParamCount,
 };
 
@@ -54,6 +59,8 @@ enum ParamId {
     GradientGroupEndId = 10,
     SquareCornersId = 11,
     VisualWidthId = 12,
+    SharpenAlphaId = 13,
+    ConvertToCompositionPixelsId = 14,
 };
 
 constexpr A_long kInputCheckout = 0;
@@ -97,6 +104,15 @@ struct UiLabels {
     UiLabel useSquare{"Use Square Corners", L"使用方角"};
     UiLabel visualWidth{"Visual Width", L"视觉粗细"};
     UiLabel keepVisualWidth{"Keep Visual Width", L"保持视觉粗细"};
+    UiLabel sharpenAlpha{"Sharpen Source Alpha", L"锐化源 Alpha 边缘"};
+    UiLabel compositionPixels{"Stroke After Scaling", L"缩放后描边"};
+    UiLabel convert{"Convert to Composition Pixels", L"转换为合成像素"};
+    UiLabel scriptingUnavailable{"Composition pixel conversion needs After Effects scripting.",
+                                 L"合成像素转换需要 After Effects 的脚本功能。"};
+    UiLabel layerUnavailable{"Could not identify the layer containing this effect.",
+                             L"无法定位当前效果所在的图层。"};
+    UiLabel schedulingFailed{"After Effects could not start composition pixel conversion.",
+                             L"After Effects 无法启动合成像素转换。"};
 };
 
 const UiLabels& Labels()
@@ -136,12 +152,31 @@ private:
     const Suite* suite_ = nullptr;
 };
 
-static_assert(STROKE_VERSION == PF_VERSION(1, 1, 0, PF_Stage_RELEASE, 1));
+static_assert(STROKE_VERSION == PF_VERSION(1, 2, 0, PF_Stage_RELEASE, 1));
 static_assert(STROKE_OUT_FLAGS == (PF_OutFlag_DEEP_COLOR_AWARE | PF_OutFlag_I_EXPAND_BUFFER));
 static_assert(STROKE_OUT_FLAGS2 ==
               (PF_OutFlag2_SUPPORTS_SMART_RENDER | PF_OutFlag2_FLOAT_COLOR_AWARE |
                PF_OutFlag2_SUPPORTS_THREADED_RENDERING | PF_OutFlag2_I_MIX_GUID_DEPENDENCIES |
                PF_OutFlag2_PARAM_GROUP_START_COLLAPSED_FLAG));
+
+// Only the main-thread global setup and the effect controls button use this ID.
+std::optional<AEGP_PluginID> scriptingPluginId;
+
+PF_Err GlobalSetup(PF_InData* in_data, PF_OutData* out_data)
+{
+    out_data->my_version = STROKE_VERSION;
+    out_data->out_flags = STROKE_OUT_FLAGS;
+    out_data->out_flags2 = STROKE_OUT_FLAGS2;
+    if (!scriptingPluginId) {
+        ScopedSuite<AEGP_UtilitySuite6> utility(in_data->pica_basicP, kAEGPUtilitySuite,
+                                                kAEGPUtilitySuiteVersion6);
+        AEGP_PluginID id{};
+        if (utility && !utility->AEGP_RegisterWithAEGP(nullptr, STROKE_MATCH_NAME, &id)) {
+            scriptingPluginId = id;
+        }
+    }
+    return PF_Err_NONE;
+}
 
 PF_Err ParamsSetup(PF_InData* in_data, PF_OutData* out_data)
 {
@@ -169,6 +204,9 @@ PF_Err ParamsSetup(PF_InData* in_data, PF_OutData* out_data)
     PF_ADD_CHECKBOX(text.square.Get(), text.useSquare.Get(), FALSE, 0, SquareCornersId);
     def = {};
     PF_ADD_CHECKBOX(text.visualWidth.Get(), text.keepVisualWidth.Get(), FALSE, 0, VisualWidthId);
+    PF_ADD_CHECKBOXX(text.sharpenAlpha.Get(), FALSE, 0, SharpenAlphaId);
+    PF_ADD_BUTTON(text.compositionPixels.Get(), text.convert.Get(), 0,
+                  PF_ParamFlag_SUPERVISE | PF_ParamFlag_CANNOT_TIME_VARY, ConvertToCompositionPixelsId);
     out_data->num_params = ParamCount;
     return PF_Err_NONE;
 }
@@ -223,6 +261,7 @@ stroke::Settings ReadGeometry(PF_InData* in_data, PF_ParamDef* const params[])
     settings.width = static_cast<float>(params[Width]->u.fs_d.value);
     settings.feather = static_cast<float>(params[Feather]->u.fs_d.value);
     settings.opacity = static_cast<float>(params[Opacity]->u.fs_d.value) / 100.0f;
+    settings.sharpenSourceAlpha = params[SharpenAlpha]->u.bd.value != 0;
     settings.pixelSizeX = Ratio(in_data->pixel_aspect_ratio) / Ratio(in_data->downsample_x);
     settings.pixelSizeY = 1.0f / Ratio(in_data->downsample_y);
     if (params[VisualWidth]->u.bd.value && settings.width > 0 && settings.opacity > 0) {
@@ -301,7 +340,7 @@ PF_Err PreRender(PF_InData* in_data, PF_PreRenderExtra* extra)
 {
     constexpr ParamIndex renderParams[] = {
         Mode, Width, SolidColor, AlphaThreshold, Feather, Opacity,
-        GradientStart, GradientEnd, SquareCorners, VisualWidth,
+        GradientStart, GradientEnd, SquareCorners, VisualWidth, SharpenAlpha,
     };
     std::array<PF_ParamDef, ParamCount> values{};
     std::array<PF_ParamDef*, ParamCount> params{};
@@ -435,6 +474,77 @@ PF_Err Render(PF_InData* in_data, PF_ParamDef* params[], PF_EffectWorld* output)
     return PF_Err_NONE;
 }
 
+PF_Err ShowConversionError(PF_OutData* out_data, const UiLabel& message)
+{
+    std::snprintf(out_data->return_msg, sizeof(out_data->return_msg), "%s", message.Get());
+    out_data->out_flags |= PF_OutFlag_DISPLAY_ERROR_MESSAGE;
+    return PF_Err_NONE;
+}
+
+std::string ScheduleConversion(AEGP_LayerIDVal layerId, A_long compId)
+{
+    std::string script = "(function () {\nvar myStrokeTargetLayerId = " + std::to_string(layerId)
+        + ";\nvar myStrokeTargetCompId = " + std::to_string(compId) + ";\n";
+    script += stroke::CompositionPixelsScript();
+    script += "\n}());";
+
+    // The deferred script can move this effect after its button callback has returned.
+    std::string command = "app.scheduleTask(\"";
+    command.reserve(script.size() + 64);
+    for (const char character : script) {
+        switch (character) {
+            case '\\': command += "\\\\"; break;
+            case '"': command += "\\\""; break;
+            case '\r': command += "\\r"; break;
+            case '\n': command += "\\n"; break;
+            default: command += character; break;
+        }
+    }
+    command += "\", 25, false);";
+    return command;
+}
+
+PF_Err UserChangedParam(PF_InData* in_data, PF_OutData* out_data,
+                        const PF_UserChangedParamExtra* extra)
+{
+    if (!extra || extra->param_index != ConvertToCompositionPixels) {
+        return PF_Err_NONE;
+    }
+
+    const auto& text = Labels();
+    auto* basic = in_data->pica_basicP;
+    ScopedSuite<AEGP_UtilitySuite6> utility(basic, kAEGPUtilitySuite, kAEGPUtilitySuiteVersion6);
+    A_Boolean scriptingAvailable = FALSE;
+    if (!scriptingPluginId || !utility || utility->AEGP_IsScriptingAvailable(&scriptingAvailable) ||
+        !scriptingAvailable) {
+        return ShowConversionError(out_data, text.scriptingUnavailable);
+    }
+
+    ScopedSuite<AEGP_PFInterfaceSuite1> pf(basic, kAEGPPFInterfaceSuite, kAEGPPFInterfaceSuiteVersion1);
+    ScopedSuite<AEGP_LayerSuite9> layers(basic, kAEGPLayerSuite, kAEGPLayerSuiteVersion9);
+    ScopedSuite<AEGP_CompSuite11> comps(basic, kAEGPCompSuite, kAEGPCompSuiteVersion11);
+    ScopedSuite<AEGP_ItemSuite9> items(basic, kAEGPItemSuite, kAEGPItemSuiteVersion9);
+    AEGP_LayerH layer = nullptr;
+    AEGP_CompH comp = nullptr;
+    AEGP_ItemH item = nullptr;
+    AEGP_LayerIDVal layerId{};
+    A_long compId = 0;
+    if (!pf || !layers || !comps || !items ||
+        pf->AEGP_GetEffectLayer(in_data->effect_ref, &layer) || !layer ||
+        layers->AEGP_GetLayerID(layer, &layerId) ||
+        layers->AEGP_GetLayerParentComp(layer, &comp) || !comp ||
+        comps->AEGP_GetItemFromComp(comp, &item) || !item ||
+        items->AEGP_GetItemID(item, &compId)) {
+        return ShowConversionError(out_data, text.layerUnavailable);
+    }
+
+    const auto command = ScheduleConversion(layerId, compId);
+    if (utility->AEGP_ExecuteScript(*scriptingPluginId, command.c_str(), FALSE, nullptr, nullptr)) {
+        return ShowConversionError(out_data, text.schedulingFailed);
+    }
+    return PF_Err_NONE;
+}
+
 }  // namespace
 
 extern "C" DllExport PF_Err PluginDataEntryFunction(
@@ -462,12 +572,11 @@ extern "C" DllExport PF_Err EffectMain(
                               STROKE_VERSION_TEXT);
                 return PF_Err_NONE;
             case PF_Cmd_GLOBAL_SETUP:
-                out_data->my_version = STROKE_VERSION;
-                out_data->out_flags = STROKE_OUT_FLAGS;
-                out_data->out_flags2 = STROKE_OUT_FLAGS2;
-                return PF_Err_NONE;
+                return GlobalSetup(in_data, out_data);
             case PF_Cmd_PARAMS_SETUP:
                 return ParamsSetup(in_data, out_data);
+            case PF_Cmd_USER_CHANGED_PARAM:
+                return UserChangedParam(in_data, out_data, static_cast<const PF_UserChangedParamExtra*>(extra));
             case PF_Cmd_SMART_PRE_RENDER:
                 return PreRender(in_data, static_cast<PF_PreRenderExtra*>(extra));
             case PF_Cmd_SMART_RENDER:
