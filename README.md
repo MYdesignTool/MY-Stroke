@@ -4,11 +4,17 @@ MY Stroke 是面向 After Effects 2023（23.x）及以上版本的 Windows x64 �
 
 ## 安装与使用
 
-1. 退出 After Effects。
-2. 将新版 `MY Stroke.aex` 复制到对应 AE 版本的 `Support Files\Plug-ins` 文件夹。从 1.0 升级时，先移出旧的 `ContourStudio.aex`。
-3. 重新打开 After Effects，选中图层，在「效果和预设」搜索 **MY Stroke** 后应用。
+1. 在 [GitHub Releases](https://github.com/MYdesignTool/MY-Stroke/releases) 下载英文版（`en`）或简体中文版（`zh-CN`）。
+2. 退出 After Effects，解压后将 `MY Stroke.aex` 复制到对应 AE 版本的 `Support Files\Plug-ins` 文件夹。两版使用同一效果标识，安装时只保留一个版本。
+3. 重新打开 After Effects，选中图层，在「效果和预设」搜索 **MY Stroke** 后应用。在效果标题的 **Reset** 旁点击 **Options…** 可查看版本。
 
-在使用简体中文系统代码页的 Windows 上，插件显示简体中文参数。其他代码页使用英文标签。升级保留旧工程使用的效果匹配名 `MY Contour Studio`。
+英文版固定使用英文。简体中文版在 Windows 系统代码页为简体中文（936）或 UTF-8 时显示简体中文参数，其他代码页上的原生参数标签回退为英文。Reset 和 Options 的文字由 AE 的界面语言决定。
+
+## GPU 和多帧渲染
+
+在「文件 → 项目设置 → 视频渲染和效果」中选择 Mercury GPU 加速（CUDA）。CUDA 版通过 AE 的 GPU 接口在 Windows 的 NVIDIA 显卡上执行描边。选择软件渲染，或 AE 提供其他 GPU 后端时，描边使用 CPU。安装已编译的插件时使用现有 NVIDIA 驱动即可。[Adobe GPU 设置说明](https://helpx.adobe.com/in/after-effects/desktop/get-started/technical-requirements/basics-gpu-after-effects.html)
+
+在「编辑 → 首选项 → 内存与性能」中启用多帧渲染，可让 AE 同时处理不同帧。每次渲染使用独立工作区。CUDA 距离场分块计算，每次渲染的临时距离场缓冲最多 32 MiB，另由 AE 管理源图和输出图像显存。[Adobe 多帧渲染说明](https://helpx.adobe.com/mena_en/after-effects/desktop/render-and-export/multi-frame-rendering/multi-frame-rendering.html)
 
 ## 极端缩放下保持清晰描边
 
@@ -30,7 +36,7 @@ MY Stroke 是面向 After Effects 2023（23.x）及以上版本的 Windows x64 �
 | Alpha 阈值 | 128.0 | 控制哪些像素参与确定轮廓，数值范围 0–255，影响所有项目色深。 |
 | 描边羽化 | 1.0 | 控制外缘的透明过渡，范围 0–512 像素。需要硬边时设为 0，保留亚像素抗锯齿。 |
 | 描边不透明度 | 100% | 调整描边的透明度。设为 0 时保留原图。 |
-| 渐变设置 | 白色到黑色 | 两种渐变共用开始和结束颜色。梯度渐变还可设置开始点、结束点及各端的不透明度。 |
+| 渐变设置 | 白色到黑色 | 距离渐变显示开始颜色和结束颜色。梯度渐变另外显示开始点、结束点及各自的不透明度。纯色和源颜色扩展隐藏该组。 |
 | 方角 | 关闭 | 开启后使用方形扩展。 |
 | 视觉粗细 | 关闭 | 在普通 2D 图层的变换前补偿图层及父级缩放。 |
 | 锐化源 Alpha 边缘 | 关闭 | 将源 Alpha 阈值附近的宽过渡缩短到约一个输出像素。适用于被放大的硬边素材，使用柔边或半透明轮廓时可关闭。 |
@@ -51,9 +57,21 @@ MY Stroke 是面向 After Effects 2023（23.x）及以上版本的 Windows x64 �
 在配置好 CMake 的 PowerShell 中运行以下命令。
 
 ```powershell
-cmake -S . -B build -A x64
-cmake --build build --config Release
-ctest --test-dir build -C Release --output-on-failure
+cmake -S . -B build/en -A x64 -DMY_STROKE_UI_LANGUAGE=en
+cmake --build build/en --config Release
+ctest --test-dir build/en -C Release --output-on-failure
+
+cmake -S . -B build/zh-CN -A x64 -DMY_STROKE_UI_LANGUAGE=zh-CN
+cmake --build build/zh-CN --config Release
 ```
 
-使用 Visual Studio 生成器时，发布产物位于 `build\Release\MY Stroke.aex`。如果只需测试像素渲染，可在配置时添加 `-DCONTOUR_BUILD_PLUGIN=OFF`。
+使用 Visual Studio 生成器时，每个构建目录下的 `Release` 文件夹都包含 `MY Stroke.aex`。如果只需测试像素渲染，可在配置时添加 `-DCONTOUR_BUILD_PLUGIN=OFF`。
+
+要嵌入 CUDA 内核，使用 NVIDIA NVRTC 11.8 或兼容版本重新配置。编译结果会嵌入插件，NVRTC 仅在构建时使用。
+
+```powershell
+cmake -S . -B build/en -A x64 -DMY_STROKE_UI_LANGUAGE=en -DMY_STROKE_ENABLE_CUDA=ON "-DMY_STROKE_NVRTC_ROOT=C:/Program Files/NVIDIA GPU Computing Toolkit/CUDA/v11.8"
+cmake --build build/en --config Release
+```
+
+`MY_STROKE_NVRTC_ROOT` 也可指定包含 `bin` 的 NVIDIA NVRTC 解压目录。使用已停止支持 `compute_52` 的编译器时，可以设置 `-DMY_STROKE_CUDA_ARCHITECTURE=75`，构建面向 Turing 及更新架构的版本。[NVIDIA NVRTC 文档](https://docs.nvidia.com/cuda/archive/11.8.0/nvrtc/index.html)

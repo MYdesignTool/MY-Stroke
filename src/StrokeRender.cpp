@@ -1,4 +1,5 @@
 #include "StrokeRender.h"
+#include "StrokeCoverage.h"
 
 #include <algorithm>
 #include <array>
@@ -14,6 +15,11 @@ namespace stroke {
 namespace {
 
 using Coordinate = std::int64_t;
+using coverage::EdgeDistance;
+using coverage::PixelSize;
+using coverage::Positive;
+using coverage::StrokeCoverage;
+using coverage::Unit;
 
 struct Rect {
     Coordinate left;
@@ -44,26 +50,6 @@ Rect Intersect(const Rect& first, const Rect& second)
 Rect Expand(const Rect& rect, int x, int y)
 {
     return {rect.left - x, rect.top - y, rect.right + x, rect.bottom + y};
-}
-
-double Positive(double value)
-{
-    return std::isfinite(value) && value > 0.0 ? value : 0.0;
-}
-
-double PixelSize(double value)
-{
-    return std::isfinite(value) && value > 0.0 ? value : 1.0;
-}
-
-double Unit(double value)
-{
-    return value > 0.0 ? std::min(value, 1.0) : 0.0;
-}
-
-double SmoothStep(double value)
-{
-    return value * value * (3.0 - 2.0 * value);
 }
 
 template<typename Channel>
@@ -350,118 +336,6 @@ Color FillColor(const Settings& settings, const ConstImageView& source, const Ca
     default:
         return settings.solidColor;
     }
-}
-
-struct PixelFootprint {
-    double nearX;
-    double farX;
-    double nearY;
-    double farY;
-};
-
-template<bool Square>
-double EdgeDistance(double x, double y)
-{
-    if constexpr (Square) {
-        return std::max(x, y);
-    } else {
-        return std::sqrt(x * x + y * y);
-    }
-}
-
-double CircleHeight(double squaredRadius, double x)
-{
-    return std::sqrt(std::max(0.0, squaredRadius - x * x));
-}
-
-template<bool Square>
-double HardCoverage(const PixelFootprint& pixel, double radius, double nearest, double farthest)
-{
-    if (radius <= nearest) {
-        return 0.0;
-    }
-    if (radius >= farthest) {
-        return 1.0;
-    }
-    const auto width = pixel.farX - pixel.nearX;
-    const auto height = pixel.farY - pixel.nearY;
-    if constexpr (Square) {
-        const auto x = Unit((radius - pixel.nearX) / width);
-        const auto y = Unit((radius - pixel.nearY) / height);
-        return x * y;
-    } else {
-        // A seed pixel is a rectangle. Its Euclidean expansion in this
-        // quadrant has a circular corner, clipped to the output pixel.
-        const auto squaredRadius = radius * radius;
-        const auto flatRight = std::clamp(CircleHeight(squaredRadius, pixel.farY),
-                                           pixel.nearX, pixel.farX);
-        const auto curveRight = std::min(pixel.farX, CircleHeight(squaredRadius, pixel.nearY));
-        const auto integral = [radius, squaredRadius](double x) {
-            return 0.5 * (x * CircleHeight(squaredRadius, x)
-                + squaredRadius * std::asin(Unit(x / radius)));
-        };
-        const auto area = (flatRight - pixel.nearX) * height + integral(curveRight)
-            - integral(flatRight) - pixel.nearY * (curveRight - flatRight);
-        return Unit(area / (width * height));
-    }
-}
-
-double AxisCoverage(double near, double scale, double width, double feather)
-{
-    const auto hard = Unit((width - near) / scale);
-    if (feather == 0.0) {
-        return hard;
-    }
-    // Integrate the feather's smoothstep over a pixel crossing a straight edge.
-    const auto integral = [](double t) { return t - t * t * t * (1.0 - t * 0.5); };
-    const auto from = Unit((near - width) / feather);
-    const auto to = Unit((near + scale - width) / feather);
-    const auto strength = Unit(width / scale);
-    return Unit(hard + strength * feather * (integral(to) - integral(from)) / scale);
-}
-
-template<bool Square>
-double StrokeCoverage(double x, double y, double scaleX, double scaleY,
-                      double width, double feather)
-{
-    if (x == 0.0 && y == 0.0) {
-        return Unit(width / std::min(scaleX, scaleY));
-    }
-    if (x == 0.0) {
-        return AxisCoverage(y - scaleY, scaleY, width, feather);
-    }
-    if (y == 0.0) {
-        return AxisCoverage(x - scaleX, scaleX, width, feather);
-    }
-
-    const PixelFootprint pixel{x - scaleX, x, y - scaleY, y};
-    const auto nearest = EdgeDistance<Square>(pixel.nearX, pixel.nearY);
-    if (nearest >= width + feather) {
-        return 0.0;
-    }
-    const auto farthest = EdgeDistance<Square>(pixel.farX, pixel.farY);
-    if (feather == 0.0 || farthest <= width) {
-        return HardCoverage<Square>(pixel, width, nearest, farthest);
-    }
-
-    // Integrate the smoothstep feather as weighted coverage at concentric radii.
-    // The constant regions are exact and three Gauss-Legendre samples cover the curved part.
-    const auto from = Unit((nearest - width) / feather);
-    const auto to = Unit((farthest - width) / feather);
-    const auto half = (to - from) * 0.5;
-    const auto middle = (from + to) * 0.5;
-    const auto sample = [&](double t) {
-        const auto radius = width + feather * t;
-        return 6.0 * t * (1.0 - t) * HardCoverage<Square>(pixel, radius, nearest, farthest);
-    };
-    constexpr double node = 0.7745966692414834;
-    const auto partial = (5.0 / 9.0) * (sample(middle - half * node) + sample(middle + half * node))
-        + (8.0 / 9.0) * sample(middle);
-    const auto feathered = Unit(1.0 - SmoothStep(to) + half * partial);
-    // Limit the soft extension of strokes that are thinner than one sample.
-    const auto pitch = Square ? (x >= y ? scaleX : scaleY) : (x * scaleX + y * scaleY) / farthest;
-    const auto hard = HardCoverage<Square>(pixel, width, nearest, farthest);
-    return hard + Unit(width / pitch) * (feathered - hard);
 }
 
 template<typename Channel, bool Square>

@@ -11,12 +11,19 @@
 #define STROKE_RESERVED_INFO 8
 
 // Literals shared by the PiPL converter and After Effects' global setup.
-// PF_VERSION(1, 3, 0, PF_Stage_RELEASE, 1)
-#define STROKE_VERSION 0x00098601
-#define STROKE_VERSION_TEXT "1.3.0"
-// PF_OutFlag_DEEP_COLOR_AWARE | PF_OutFlag_I_EXPAND_BUFFER
-#define STROKE_OUT_FLAGS 0x02000200
+// PF_VERSION(1, 4, 0, PF_Stage_RELEASE, 1)
+#define STROKE_VERSION 0x000A0601
+#define STROKE_VERSION_TEXT "1.4.0"
+// Deep color, output buffer expansion, parameter UI refreshes, and the Options dialog.
+#define STROKE_OUT_FLAGS 0x06000220
+#ifndef STROKE_CUDA_ENABLED
+#define STROKE_CUDA_ENABLED 0
+#endif
 // Smart Render, 32 bpc, multi-frame rendering, collapsed groups, and cache GUID inputs.
+#if STROKE_CUDA_ENABLED
+#define STROKE_OUT_FLAGS2 0x0A201408
+#else
 #define STROKE_OUT_FLAGS2 0x08201408
+#endif
 
 #endif

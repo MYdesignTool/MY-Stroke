@@ -7,9 +7,11 @@
     var controlIds = ['0001', '0002', '0003', '0004', '0005', '0006', '0008', '0009', '0011', '0012'];
     var sharpenId = strokeMatch + '-0013';
     var gradientIds = ['0015', '0016', '0017', '0018'];
+    var useChinese = typeof myStrokeUseChinese === 'undefined' ?
+        app.isoLanguage === 'zh_CN' : myStrokeUseChinese;
 
-    function require(condition, message) {
-        if (!condition) { throw new Error(message); }
+    function require(condition, english, chinese) {
+        if (!condition) { throw new Error(useChinese ? chinese : english); }
     }
 
     function checkProperties(group) {
@@ -21,9 +23,11 @@
                 checkProperties(property);
             } else {
                 require(!property.canSetExpression || !property.expressionEnabled,
+                    'The selected layer has enabled expressions. Precomposing would change their layer or composition context.',
                     '所选图层有启用的表达式，预合成会改变表达式的图层或合成上下文。');
                 if (property.propertyValueType === PropertyValueType.LAYER_INDEX) {
                     require(property.numKeys === 0 && property.value <= 0,
+                        'An effect on the selected layer references another layer in this composition.',
                         '所选图层的效果引用了当前合成中的其他图层。');
                 }
             }
@@ -36,11 +40,13 @@
             var target = project && project.layerByID(myStrokeTargetLayerId);
             require(target && target.containingComp instanceof CompItem &&
                 (typeof myStrokeTargetCompId === 'undefined' || target.containingComp.id === myStrokeTargetCompId),
+                'Could not find the layer containing this MY Stroke effect.',
                 '找不到这个 MY Stroke 所属的图层。');
             return target;
         }
         var comp = project && project.activeItem;
         require(comp instanceof CompItem && comp.selectedLayers.length === 1,
+            'Select one 2D raster footage layer in the composition timeline.',
             '请在合成时间轴中选中一个 2D 栅格素材图层。');
         return comp.selectedLayers[0];
     }
@@ -48,15 +54,19 @@
     function checkLayer(comp, layer) {
         require(layer instanceof AVLayer && layer.source instanceof FootageItem && layer.hasVideo &&
             !layer.threeDLayer && !layer.adjustmentLayer && !layer.guideLayer && !layer.collapseTransformation,
+            'Select a standard 2D raster footage layer.',
             '请选择一个普通 2D 栅格素材图层。');
-        require(layer.enabled && !layer.locked, '请打开图层可见性并解锁。');
+        require(layer.enabled && !layer.locked, 'Enable visibility and unlock the layer.', '请打开图层可见性并解锁。');
         require(layer.blendingMode === BlendingMode.NORMAL && !layer.preserveTransparency && !layer.solo,
+            'Use Normal blending and turn off Solo and Preserve Underlying Transparency.',
             '所选图层须使用正常混合模式，并关闭独奏和保留底层透明度。');
         require(!layer.parent && !layer.hasTrackMatte && !layer.isTrackMatte,
+            'The layer must be independent, with no parent or track matte.',
             '所选图层须独立使用，不能有父图层或轨道遮罩。');
         for (var i = 1; i <= comp.numLayers; ++i) {
             var parent = comp.layer(i).parent;
-            require(!parent || parent.index !== layer.index, '其他图层将所选图层用作父级。');
+            require(!parent || parent.index !== layer.index,
+                'Another layer uses the selected layer as its parent.', '其他图层将所选图层用作父级。');
         }
 
         var styles = layer.property('ADBE Layer Styles');
@@ -64,6 +74,7 @@
             for (var j = 1; j <= styles.numProperties; ++j) {
                 var style = styles.property(j);
                 require(!style || !style.canSetEnabled || !style.enabled,
+                    'The selected layer has layer styles that may be affected by other layers in the composition.',
                     '所选图层已有图层样式。图层样式可以受到合成里其他图层的影响。');
             }
         }
@@ -72,11 +83,13 @@
         checkProperties(layer.property(effectGroup));
         var remap = layer.property('ADBE Time Remapping');
         require(!remap || !remap.expressionEnabled,
+            'Time Remapping on the selected layer has an enabled expression.',
             '所选图层的时间重映射有启用的表达式。');
     }
 
     function readControl(property, keepSpatialPath) {
         require(property && (!property.canSetExpression || !property.expression),
+            'Stroke parameters with expressions cannot be moved outside the precomposition.',
             '已有描边参数包含表达式，无法迁移到预合成外层。');
         var control = { keys: [] };
         if (property.numKeys === 0) {
@@ -180,6 +193,7 @@
         if (!points[0] && !points[1]) { return; }
         var keepAppearance = hasPointGradient(stroke.controls[0]);
         require(!keepAppearance || !hasAnimatedTransform(layer),
+            'Converting a Point Gradient requires fixed Position, Anchor Point, Scale, and Rotation.',
             '轴向渐变需要位置、锚点、缩放和旋转保持固定，才能迁移到合成像素。');
 
         var origin = layer.sourcePointToComp([0, 0]);
@@ -192,6 +206,7 @@
         var physicalScale = similarityScale([x[0] * compPar / sourcePar, x[1] / sourcePar],
             [y[0] * compPar, y[1]]);
         require(!keepAppearance || physicalScale > 0,
+            'A Point Gradient requires uniform scaling to preserve its colors during conversion.',
             '轴向渐变需要等比例缩放，才能保留迁移前的颜色分布。');
 
         function transformVector(value) {
@@ -220,6 +235,7 @@
                 key.value = transformPoint(key.value);
                 if (key.spatialIn) {
                     require(!keepAppearance || spatialScale > 0,
+                        'The Point Gradient endpoint path cannot be preserved at this pixel aspect ratio.',
                         '轴向渐变的端点动效无法在当前像素长宽比下保持原路径。');
                     key.spatialIn = transformVector(key.spatialIn);
                     key.spatialOut = transformVector(key.spatialOut);
@@ -228,6 +244,7 @@
                     var factors = key.spatialIn && spatialScale ? [spatialScale] :
                         (!key.spatialIn && diagonal && key.inEase.length === 2 ? [x[0], y[1]] : null);
                     require(!keepAppearance || factors,
+                        'The Point Gradient endpoint easing cannot be preserved with the current layer transform.',
                         '轴向渐变的端点缓动无法在当前图层变换下准确迁移。');
                     if (factors) {
                         key.inEase = scaleEase(key.inEase, factors);
@@ -241,12 +258,14 @@
     function readExistingStroke(layer) {
         var effects = layer.property(effectGroup);
         require(effects && effects.canAddProperty(strokeMatch),
+            'MY Stroke was not found. Install the plug-in and restart After Effects.',
             '找不到 MY Stroke。请安装插件并重新启动 After Effects。');
         var result = null;
         for (var i = 1; i <= effects.numProperties; ++i) {
             var effect = effects.property(i);
             if (effect.matchName !== strokeMatch) { continue; }
             require(i === effects.numProperties,
+                'To move an existing stroke, keep one MY Stroke and place it last in the effect stack.',
                 '如要迁移现有描边，请仅保留一个 MY Stroke 并把它放在效果列表末尾。');
             result = { index: i, name: effect.name, enabled: effect.enabled && layer.effectsActive, controls: [], gradient: [] };
             for (var j = 0; j < controlIds.length; ++j) {
@@ -261,7 +280,9 @@
             var compositing = effect.property(compositingGroup);
             if (compositing) {
                 var masks = compositing.property('ADBE Effect Mask Parade');
-                require(!masks || masks.numProperties === 0, '已有 MY Stroke 的合成选项引用了图层遮罩，无法迁移。');
+                require(!masks || masks.numProperties === 0,
+                    'MY Stroke cannot be moved because its Compositing Options reference layer masks.',
+                    '已有 MY Stroke 的合成选项引用了图层遮罩，无法迁移。');
                 var opacity = compositing.property(effectOpacity);
                 if (opacity) { result.opacity = readControl(opacity); }
             }
@@ -271,7 +292,8 @@
 
     function applyStroke(outerLayer, existing, autoSharpen) {
         var stroke = outerLayer.property(effectGroup).addProperty(strokeMatch);
-        require(stroke, '无法把 MY Stroke 添加到预合成外层。');
+        require(stroke, 'Could not add MY Stroke to the outer precomposition layer.',
+            '无法把 MY Stroke 添加到预合成外层。');
         var sharpen = stroke.property(sharpenId);
         if (sharpen) {
             var saved = existing && existing.sharpen;
@@ -283,7 +305,10 @@
         }
         if (!existing) { return; }
         if (existing.name !== 'Contour Studio') { stroke.name = existing.name; }
-        for (var i = 0; i < controlIds.length; ++i) {
+        var mode = stroke.property(strokeMatch + '-' + controlIds[0]);
+        // AE scripting cannot write hidden properties. Expose the gradient controls during the copy.
+        mode.setValue(3);
+        for (var i = 1; i < controlIds.length; ++i) {
             writeControl(stroke.property(strokeMatch + '-' + controlIds[i]), existing.controls[i]);
         }
         for (var g = 0; g < gradientIds.length; ++g) {
@@ -291,6 +316,7 @@
                 writeControl(stroke.property(strokeMatch + '-' + gradientIds[g]), existing.gradient[g]);
             }
         }
+        writeControl(mode, existing.controls[0]);
         if (existing.opacity) {
             writeControl(stroke.property(compositingGroup).property(effectOpacity), existing.opacity);
         }
@@ -362,6 +388,7 @@
             var outer = comp.layer(index);
             require(precomp && outer.source && outer.source.id === precomp.id &&
                 precomp.width === comp.width && precomp.height === comp.height,
+                'After Effects returned unexpected precomposition dimensions or layer order.',
                 'After Effects 返回了意外的预合成尺寸或图层顺序。');
             outer.name = name;
             outer.label = label;
@@ -385,6 +412,7 @@
             app.endUndoGroup();
         }
     } catch (error) {
-        alert(error.message + (changed ? '\n可撤销一次恢复运行前的图层。' : ''), command);
+        var undoHint = useChinese ? '可撤销一次恢复运行前的图层。' : 'Undo once to restore the original layers.';
+        alert(error.message + (changed ? '\n' + undoHint : ''), command);
     }
 }());

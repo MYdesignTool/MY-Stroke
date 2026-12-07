@@ -10,6 +10,10 @@
 #include "CompositionPixelsScript.h"
 #include "StrokeConfig.h"
 #include "StrokeRender.h"
+#include "StrokeSuites.h"
+#if STROKE_CUDA_ENABLED
+#include "StrokeCuda.h"
+#endif
 
 #include <algorithm>
 #include <array>
@@ -25,6 +29,8 @@
 #include <Windows.h>
 
 namespace {
+
+using stroke::ScopedSuite;
 
 enum ParamIndex {
     Input,
@@ -75,10 +81,14 @@ constexpr A_long kInputCheckout = 0;
 constexpr float kMinVisualScale = 0.05f;
 
 // Native effect controls in this SDK take platform-encoded narrow strings.
-bool ChineseControls()
+UINT ChineseControlCodePage()
 {
-    return GetACP() == 936 ||
-           (GetACP() == CP_UTF8 && PRIMARYLANGID(GetSystemDefaultLangID()) == LANG_CHINESE);
+    if constexpr (STROKE_CHINESE_UI) {
+        const UINT codePage = GetACP();
+        return codePage == 936 || codePage == CP_UTF8 ? codePage : 0;
+    } else {
+        return 0;
+    }
 }
 
 struct UiLabel {
@@ -87,9 +97,11 @@ struct UiLabel {
 
     UiLabel(const char* fallback, const wchar_t* simplified) : english(fallback)
     {
-        if (ChineseControls()) {
-            WideCharToMultiByte(CP_ACP, 0, simplified, -1, translated.data(),
-                                static_cast<int>(translated.size()), nullptr, nullptr);
+        if (const UINT codePage = ChineseControlCodePage()) {
+            if (!WideCharToMultiByte(codePage, 0, simplified, -1, translated.data(),
+                                     static_cast<int>(translated.size()), nullptr, nullptr)) {
+                translated[0] = '\0';
+            }
         }
     }
 
@@ -133,60 +145,47 @@ const UiLabels& Labels()
     return labels;
 }
 
-template<class Suite>
-class ScopedSuite {
-public:
-    ScopedSuite(SPBasicSuite* basic, const char* name, int version)
-        : basic_(basic), name_(name), version_(version)
-    {
-        const void* suite = nullptr;
-        if (basic_ && basic_->AcquireSuite(name_, version_, &suite) == 0) {
-            suite_ = static_cast<const Suite*>(suite);
-        }
-    }
-
-    ~ScopedSuite()
-    {
-        if (suite_) {
-            basic_->ReleaseSuite(name_, version_);
-        }
-    }
-
-    ScopedSuite(const ScopedSuite&) = delete;
-    ScopedSuite& operator=(const ScopedSuite&) = delete;
-    explicit operator bool() const { return suite_ != nullptr; }
-    const Suite* operator->() const { return suite_; }
-
-private:
-    SPBasicSuite* basic_;
-    const char* name_;
-    int version_;
-    const Suite* suite_ = nullptr;
-};
-
-static_assert(STROKE_VERSION == PF_VERSION(1, 3, 0, PF_Stage_RELEASE, 1));
-static_assert(STROKE_OUT_FLAGS == (PF_OutFlag_DEEP_COLOR_AWARE | PF_OutFlag_I_EXPAND_BUFFER));
+static_assert(STROKE_VERSION == PF_VERSION(1, 4, 0, PF_Stage_RELEASE, 1));
+static_assert(STROKE_OUT_FLAGS == (PF_OutFlag_DEEP_COLOR_AWARE | PF_OutFlag_I_EXPAND_BUFFER |
+                                   PF_OutFlag_SEND_UPDATE_PARAMS_UI | PF_OutFlag_I_DO_DIALOG));
 static_assert(STROKE_OUT_FLAGS2 ==
               (PF_OutFlag2_SUPPORTS_SMART_RENDER | PF_OutFlag2_FLOAT_COLOR_AWARE |
                PF_OutFlag2_SUPPORTS_THREADED_RENDERING | PF_OutFlag2_I_MIX_GUID_DEPENDENCIES |
-               PF_OutFlag2_PARAM_GROUP_START_COLLAPSED_FLAG));
+               PF_OutFlag2_PARAM_GROUP_START_COLLAPSED_FLAG
+#if STROKE_CUDA_ENABLED
+               | PF_OutFlag2_SUPPORTS_GPU_RENDER_F32
+#endif
+              ));
 
-// Only the main-thread global setup and the effect controls button use this ID.
-std::optional<AEGP_PluginID> scriptingPluginId;
+// Only global setup and main-thread UI callbacks use this ID.
+std::optional<AEGP_PluginID> registeredPluginId;
 
 PF_Err GlobalSetup(PF_InData* in_data, PF_OutData* out_data)
 {
     out_data->my_version = STROKE_VERSION;
     out_data->out_flags = STROKE_OUT_FLAGS;
     out_data->out_flags2 = STROKE_OUT_FLAGS2;
-    if (!scriptingPluginId) {
+    if (!registeredPluginId) {
         ScopedSuite<AEGP_UtilitySuite6> utility(in_data->pica_basicP, kAEGPUtilitySuite,
                                                 kAEGPUtilitySuiteVersion6);
         AEGP_PluginID id{};
         if (utility && !utility->AEGP_RegisterWithAEGP(nullptr, STROKE_MATCH_NAME, &id)) {
-            scriptingPluginId = id;
+            registeredPluginId = id;
         }
     }
+    return PF_Err_NONE;
+}
+
+PF_Err ShowVersion(PF_InData* in_data)
+{
+    ScopedSuite<AEGP_UtilitySuite6> utility(in_data->pica_basicP, kAEGPUtilitySuite,
+                                            kAEGPUtilitySuiteVersion6);
+    HWND owner = nullptr;
+    if (utility) {
+        utility->AEGP_GetMainHWND(&owner);
+    }
+    MessageBoxA(owner, STROKE_DISPLAY_NAME " v" STROKE_VERSION_TEXT, STROKE_DISPLAY_NAME,
+                MB_OK | MB_ICONINFORMATION);
     return PF_Err_NONE;
 }
 
@@ -194,7 +193,7 @@ PF_Err ParamsSetup(PF_InData* in_data, PF_OutData* out_data)
 {
     PF_ParamDef def{};
     const auto& text = Labels();
-    PF_ADD_POPUPX(text.mode.Get(), 4, 1, text.modes.Get(), 0, ModeId);
+    PF_ADD_POPUPX(text.mode.Get(), 4, 1, text.modes.Get(), PF_ParamFlag_SUPERVISE, ModeId);
     PF_ADD_FLOAT_SLIDERX(text.width.Get(), 0, 1024, 0, 100, 5,
                          PF_Precision_TENTHS, 0, 0, WidthId);
     def = {};
@@ -205,19 +204,24 @@ PF_Err ParamsSetup(PF_InData* in_data, PF_OutData* out_data)
                          PF_Precision_TENTHS, 0, 0, FeatherId);
     PF_ADD_FLOAT_SLIDERX(text.opacity.Get(), 0, 100, 0, 100, 100,
                          PF_Precision_TENTHS, PF_ValueDisplayFlag_PERCENT, 0, OpacityId);
-    PF_ADD_TOPICX(text.gradient.Get(), PF_ParamFlag_START_COLLAPSED, GradientGroupId);
+    constexpr PF_ParamFlags gradientFlags = PF_ParamFlag_SKIP_REVEAL_WHEN_UNHIDDEN;
+    PF_ADD_TOPICX(text.gradient.Get(), PF_ParamFlag_START_COLLAPSED | gradientFlags, GradientGroupId);
     def = {};
+    def.flags = gradientFlags;
     PF_ADD_POINT(text.startPoint.Get(), 10, 50, FALSE, GradientStartPointId);
     def = {};
+    def.flags = gradientFlags;
     PF_ADD_COLOR(text.start.Get(), 255, 255, 255, GradientStartId);
     PF_ADD_FLOAT_SLIDERX(text.startOpacity.Get(), 0, 100, 0, 100, 100,
-                         PF_Precision_TENTHS, PF_ValueDisplayFlag_PERCENT, 0, GradientStartOpacityId);
+                         PF_Precision_TENTHS, PF_ValueDisplayFlag_PERCENT, gradientFlags, GradientStartOpacityId);
     def = {};
+    def.flags = gradientFlags;
     PF_ADD_POINT(text.endPoint.Get(), 90, 50, FALSE, GradientEndPointId);
     def = {};
+    def.flags = gradientFlags;
     PF_ADD_COLOR(text.end.Get(), 0, 0, 0, GradientEndId);
     PF_ADD_FLOAT_SLIDERX(text.endOpacity.Get(), 0, 100, 0, 100, 100,
-                         PF_Precision_TENTHS, PF_ValueDisplayFlag_PERCENT, 0, GradientEndOpacityId);
+                         PF_Precision_TENTHS, PF_ValueDisplayFlag_PERCENT, gradientFlags, GradientEndOpacityId);
     def = {};
     PF_END_TOPIC(GradientGroupEndId);
     def = {};
@@ -440,6 +444,11 @@ PF_Err PreRender(PF_InData* in_data, PF_PreRenderExtra* extra)
     }
     output.max_result_rect = Expanded(input.max_result_rect, padX, padY);
     output.solid = !padX && !padY && input.solid;
+#if STROKE_CUDA_ENABLED
+    if (extra->input->what_gpu == PF_GPU_Framework_CUDA && extra->input->gpu_data) {
+        output.flags |= PF_RenderOutputFlag_GPU_RENDER_POSSIBLE;
+    }
+#endif
     output.pre_render_data = data.release();
     output.delete_pre_render_data_func = DeleteSettings;
     return PF_Err_NONE;
@@ -469,7 +478,7 @@ void RenderWorlds(const PF_EffectWorld* input, PF_EffectWorld& output,
     stroke::RenderStroke(source, destination, settings);
 }
 
-PF_Err SmartRender(PF_InData* in_data, PF_SmartRenderExtra* extra)
+PF_Err SmartRender(PF_InData* in_data, PF_SmartRenderExtra* extra, bool useGpu = false)
 {
     const auto* settings = static_cast<const stroke::Settings*>(extra->input->pre_render_data);
     if (!settings) {
@@ -483,6 +492,13 @@ PF_Err SmartRender(PF_InData* in_data, PF_SmartRenderExtra* extra)
     PF_EffectWorld* output = nullptr;
     err = extra->cb->checkout_output(in_data->effect_ref, &output);
     if (!err && output) {
+        if (useGpu) {
+#if STROKE_CUDA_ENABLED
+            return stroke::gpu::Render(in_data, *extra->input, input, *output, *settings);
+#else
+            return PF_Err_BAD_CALLBACK_PARAM;
+#endif
+        }
         RenderWorlds(input, *output, input ? input->origin_x : 0, input ? input->origin_y : 0,
                      output->origin_x, output->origin_y,
                      PixelFormat(extra->input->bitdepth), *settings);
@@ -528,10 +544,59 @@ PF_Err ShowConversionError(PF_OutData* out_data, const UiLabel& message)
     return PF_Err_NONE;
 }
 
+PF_Err UpdateGradientUi(PF_InData* in_data, PF_ParamDef* params[])
+{
+    if (!registeredPluginId || !params || !params[Mode]) {
+        return PF_Err_NONE;
+    }
+
+    auto* basic = in_data->pica_basicP;
+    ScopedSuite<AEGP_PFInterfaceSuite1> pf(basic, kAEGPPFInterfaceSuite, kAEGPPFInterfaceSuiteVersion1);
+    ScopedSuite<AEGP_EffectSuite4> effects(basic, kAEGPEffectSuite, kAEGPEffectSuiteVersion4);
+    ScopedSuite<AEGP_StreamSuite6> streams(basic, kAEGPStreamSuite, kAEGPStreamSuiteVersion6);
+    ScopedSuite<AEGP_DynamicStreamSuite4> visibility(basic, kAEGPDynamicStreamSuite, kAEGPDynamicStreamSuiteVersion4);
+    AEGP_EffectRefH effect = nullptr;
+    if (!pf || !effects || !streams || !visibility ||
+        pf->AEGP_GetNewEffectForEffect(*registeredPluginId, in_data->effect_ref, &effect) || !effect) {
+        return PF_Err_NONE;
+    }
+
+    const auto mode = static_cast<stroke::FillMode>(params[Mode]->u.pd.value);
+    const bool usePoints = mode == stroke::FillMode::PointGradient;
+    const bool useGradient = usePoints || mode == stroke::FillMode::DistanceGradient;
+    const struct {
+        ParamIndex index;
+        bool visible;
+    } gradientControls[] = {
+        {GradientGroup, useGradient},
+        {GradientStartPoint, usePoints}, {GradientStart, useGradient}, {GradientStartOpacity, usePoints},
+        {GradientEndPoint, usePoints}, {GradientEnd, useGradient}, {GradientEndOpacity, usePoints},
+    };
+
+    // AE's stream visibility is per effect instance and leaves values and keyframes intact.
+    for (const auto& control : gradientControls) {
+        AEGP_StreamRefH stream = nullptr;
+        if (!streams->AEGP_GetNewEffectStreamByIndex(*registeredPluginId, effect, control.index, &stream) &&
+            stream) {
+            AEGP_DynStreamFlags flags{};
+            const bool hide = !control.visible;
+            if (!visibility->AEGP_GetDynamicStreamFlags(stream, &flags) &&
+                ((flags & AEGP_DynStreamFlag_HIDDEN) != 0) != hide) {
+                visibility->AEGP_SetDynamicStreamFlag(stream, AEGP_DynStreamFlag_HIDDEN, FALSE, hide);
+            }
+            streams->AEGP_DisposeStream(stream);
+        }
+    }
+    effects->AEGP_DisposeEffect(effect);
+    return PF_Err_NONE;
+}
+
 std::string ScheduleConversion(AEGP_LayerIDVal layerId, A_long compId)
 {
     std::string script = "(function () {\nvar myStrokeTargetLayerId = " + std::to_string(layerId)
         + ";\nvar myStrokeTargetCompId = " + std::to_string(compId) + ";\n";
+    script += STROKE_CHINESE_UI ? "var myStrokeUseChinese = true;\n"
+                               : "var myStrokeUseChinese = false;\n";
     script += stroke::CompositionPixelsScript();
     script += "\n}());";
 
@@ -551,9 +616,12 @@ std::string ScheduleConversion(AEGP_LayerIDVal layerId, A_long compId)
     return command;
 }
 
-PF_Err UserChangedParam(PF_InData* in_data, PF_OutData* out_data,
+PF_Err UserChangedParam(PF_InData* in_data, PF_OutData* out_data, PF_ParamDef* params[],
                         const PF_UserChangedParamExtra* extra)
 {
+    if (extra && extra->param_index == Mode) {
+        return UpdateGradientUi(in_data, params);
+    }
     if (!extra || extra->param_index != ConvertToCompositionPixels) {
         return PF_Err_NONE;
     }
@@ -562,7 +630,7 @@ PF_Err UserChangedParam(PF_InData* in_data, PF_OutData* out_data,
     auto* basic = in_data->pica_basicP;
     ScopedSuite<AEGP_UtilitySuite6> utility(basic, kAEGPUtilitySuite, kAEGPUtilitySuiteVersion6);
     A_Boolean scriptingAvailable = FALSE;
-    if (!scriptingPluginId || !utility || utility->AEGP_IsScriptingAvailable(&scriptingAvailable) ||
+    if (!registeredPluginId || !utility || utility->AEGP_IsScriptingAvailable(&scriptingAvailable) ||
         !scriptingAvailable) {
         return ShowConversionError(out_data, text.scriptingUnavailable);
     }
@@ -586,7 +654,7 @@ PF_Err UserChangedParam(PF_InData* in_data, PF_OutData* out_data,
     }
 
     const auto command = ScheduleConversion(layerId, compId);
-    if (utility->AEGP_ExecuteScript(*scriptingPluginId, command.c_str(), FALSE, nullptr, nullptr)) {
+    if (utility->AEGP_ExecuteScript(*registeredPluginId, command.c_str(), FALSE, nullptr, nullptr)) {
         return ShowConversionError(out_data, text.schedulingFailed);
     }
     return PF_Err_NONE;
@@ -618,16 +686,29 @@ extern "C" DllExport PF_Err EffectMain(
                               "%s v%s\rAlpha-based outer stroke.", STROKE_DISPLAY_NAME,
                               STROKE_VERSION_TEXT);
                 return PF_Err_NONE;
+            case PF_Cmd_DO_DIALOG:
+                return ShowVersion(in_data);
             case PF_Cmd_GLOBAL_SETUP:
                 return GlobalSetup(in_data, out_data);
             case PF_Cmd_PARAMS_SETUP:
                 return ParamsSetup(in_data, out_data);
             case PF_Cmd_USER_CHANGED_PARAM:
-                return UserChangedParam(in_data, out_data, static_cast<const PF_UserChangedParamExtra*>(extra));
+                return UserChangedParam(in_data, out_data, params,
+                                        static_cast<const PF_UserChangedParamExtra*>(extra));
+            case PF_Cmd_UPDATE_PARAMS_UI:
+                return UpdateGradientUi(in_data, params);
             case PF_Cmd_SMART_PRE_RENDER:
                 return PreRender(in_data, static_cast<PF_PreRenderExtra*>(extra));
             case PF_Cmd_SMART_RENDER:
                 return SmartRender(in_data, static_cast<PF_SmartRenderExtra*>(extra));
+#if STROKE_CUDA_ENABLED
+            case PF_Cmd_GPU_DEVICE_SETUP:
+                return stroke::gpu::Setup(in_data, out_data, *static_cast<PF_GPUDeviceSetupExtra*>(extra));
+            case PF_Cmd_GPU_DEVICE_SETDOWN:
+                return stroke::gpu::Setdown(*static_cast<PF_GPUDeviceSetdownExtra*>(extra));
+            case PF_Cmd_SMART_RENDER_GPU:
+                return SmartRender(in_data, static_cast<PF_SmartRenderExtra*>(extra), true);
+#endif
             case PF_Cmd_FRAME_SETUP:
                 return FrameSetup(in_data, out_data, params);
             case PF_Cmd_RENDER:
