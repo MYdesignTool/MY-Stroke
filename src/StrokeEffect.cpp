@@ -11,6 +11,7 @@
 #include "StrokeConfig.h"
 #include "StrokeRender.h"
 #include "StrokeSuites.h"
+#include "StrokeTextureProjection.h"
 #if STROKE_CUDA_ENABLED
 #include "StrokeCuda.h"
 #endif
@@ -36,10 +37,9 @@ enum ParamIndex {
     Input,
     Mode,
     Width,
-    SolidColor,
-    AlphaThreshold,
-    Feather,
     Opacity,
+    Feather,
+    SolidColor,
     GradientGroup,
     GradientStartPoint,
     GradientStart,
@@ -48,9 +48,17 @@ enum ParamIndex {
     GradientEnd,
     GradientEndOpacity,
     GradientGroupEnd,
+    TextureGroup,
+    TextureLayer,
+    TextureOffset,
+    TextureRotation,
+    TextureScale,
+    TextureTilingMode,
+    TextureGroupEnd,
     SquareCorners,
-    VisualWidth,
+    AlphaThreshold,
     SharpenAlpha,
+    VisualWidth,
     ConvertToCompositionPixels,
     ParamCount,
 };
@@ -75,9 +83,17 @@ enum ParamId {
     GradientStartOpacityId = 16,
     GradientEndPointId = 17,
     GradientEndOpacityId = 18,
+    TextureLayerId = 19,
+    TextureOffsetId = 20,
+    TextureGroupId = 21,
+    TextureRotationId = 22,
+    TextureScaleId = 23,
+    TextureTilingModeId = 24,
+    TextureGroupEndId = 25,
 };
 
 constexpr A_long kInputCheckout = 0;
+constexpr A_long kTextureCheckout = 1;
 constexpr float kMinVisualScale = 0.05f;
 
 // Native effect controls in this SDK take platform-encoded narrow strings.
@@ -92,7 +108,7 @@ UINT ChineseControlCodePage()
 }
 
 struct UiLabel {
-    std::array<char, 96> translated{};
+    std::array<char, 256> translated{};
     const char* english;
 
     UiLabel(const char* fallback, const wchar_t* simplified) : english(fallback)
@@ -110,8 +126,8 @@ struct UiLabel {
 
 struct UiLabels {
     UiLabel mode{"Fill Mode", L"填充模式"};
-    UiLabel modes{"Solid|Distance Gradient|Point Gradient|Source Color Extension",
-                  L"纯色|距离渐变|梯度渐变|源颜色扩展"};
+    UiLabel modes{"Solid|Distance Gradient|Point Gradient|Source Color Extension|Layer",
+                  L"纯色|距离渐变|梯度渐变|源颜色扩展|图层"};
     UiLabel width{"Stroke Width", L"描边粗细"};
     UiLabel solidColor{"Stroke Color", L"描边颜色"};
     UiLabel threshold{"Alpha Threshold", L"Alpha 阈值"};
@@ -130,7 +146,18 @@ struct UiLabels {
     UiLabel keepVisualWidth{"Keep Visual Width", L"保持视觉粗细"};
     UiLabel sharpenAlpha{"Sharpen Source Alpha", L"锐化源 Alpha 边缘"};
     UiLabel compositionPixels{"Stroke After Scaling", L"缩放后描边"};
-    UiLabel convert{"Convert to Composition Pixels", L"转换为合成像素"};
+    UiLabel convert{"Convert to Comp", L"转换为合成"};
+    UiLabel textureGroup{"Layer Properties", L"图层属性"};
+    UiLabel textureLayer{"Texture Layer", L"纹理图层"};
+    UiLabel textureOffset{"Texture Offset", L"纹理偏移"};
+    UiLabel textureRotation{"Texture Rotation", L"纹理旋转"};
+    UiLabel textureScale{"Texture Scale", L"纹理缩放"};
+    UiLabel textureTiling{"Tiling Mode", L"拼贴模式"};
+    UiLabel textureTilingModes{
+        "Repeat|Checker Flip H|Checker Flip V|Unfold|Checker 180 deg|Checker Flip 45 deg|"
+        "Checker 90 deg CCW|Checker 90 deg CW|Rosette|Random",
+        L"重复|交错水平翻转|交错垂直翻转|镜像展开|交错旋转 180°|交错 45° 翻转|"
+        L"交错逆时针 90°|交错顺时针 90°|玫瑰花形|随机"};
     UiLabel scriptingUnavailable{"Composition pixel conversion needs After Effects scripting.",
                                  L"合成像素转换需要 After Effects 的脚本功能。"};
     UiLabel layerUnavailable{"Could not identify the layer containing this effect.",
@@ -145,7 +172,7 @@ const UiLabels& Labels()
     return labels;
 }
 
-static_assert(STROKE_VERSION == PF_VERSION(1, 4, 0, PF_Stage_RELEASE, 1));
+static_assert(STROKE_VERSION == PF_VERSION(1, 6, 1, PF_Stage_RELEASE, 1));
 static_assert(STROKE_OUT_FLAGS == (PF_OutFlag_DEEP_COLOR_AWARE | PF_OutFlag_I_EXPAND_BUFFER |
                                    PF_OutFlag_SEND_UPDATE_PARAMS_UI | PF_OutFlag_I_DO_DIALOG));
 static_assert(STROKE_OUT_FLAGS2 ==
@@ -193,42 +220,59 @@ PF_Err ParamsSetup(PF_InData* in_data, PF_OutData* out_data)
 {
     PF_ParamDef def{};
     const auto& text = Labels();
-    PF_ADD_POPUPX(text.mode.Get(), 4, 1, text.modes.Get(), PF_ParamFlag_SUPERVISE, ModeId);
+    PF_ADD_POPUPX(text.mode.Get(), 5, 1, text.modes.Get(), PF_ParamFlag_SUPERVISE, ModeId);
     PF_ADD_FLOAT_SLIDERX(text.width.Get(), 0, 1024, 0, 100, 5,
                          PF_Precision_TENTHS, 0, 0, WidthId);
-    def = {};
-    PF_ADD_COLOR(text.solidColor.Get(), 255, 255, 255, SolidColorId);
-    PF_ADD_FLOAT_SLIDERX(text.threshold.Get(), 0, 255, 0, 255, 128,
-                         PF_Precision_TENTHS, 0, 0, AlphaThresholdId);
-    PF_ADD_FLOAT_SLIDERX(text.feather.Get(), 0, 512, 0, 50, 1,
-                         PF_Precision_TENTHS, 0, 0, FeatherId);
     PF_ADD_FLOAT_SLIDERX(text.opacity.Get(), 0, 100, 0, 100, 100,
                          PF_Precision_TENTHS, PF_ValueDisplayFlag_PERCENT, 0, OpacityId);
-    constexpr PF_ParamFlags gradientFlags = PF_ParamFlag_SKIP_REVEAL_WHEN_UNHIDDEN;
-    PF_ADD_TOPICX(text.gradient.Get(), PF_ParamFlag_START_COLLAPSED | gradientFlags, GradientGroupId);
+    PF_ADD_FLOAT_SLIDERX(text.feather.Get(), 0, 512, 0, 50, 1,
+                         PF_Precision_TENTHS, 0, 0, FeatherId);
+    constexpr PF_ParamFlags fillFlags = PF_ParamFlag_SKIP_REVEAL_WHEN_UNHIDDEN;
     def = {};
-    def.flags = gradientFlags;
+    def.flags = fillFlags;
+    PF_ADD_COLOR(text.solidColor.Get(), 255, 255, 255, SolidColorId);
+    PF_ADD_TOPICX(text.gradient.Get(), PF_ParamFlag_START_COLLAPSED | fillFlags, GradientGroupId);
+    def = {};
+    def.flags = fillFlags;
     PF_ADD_POINT(text.startPoint.Get(), 10, 50, FALSE, GradientStartPointId);
     def = {};
-    def.flags = gradientFlags;
+    def.flags = fillFlags;
     PF_ADD_COLOR(text.start.Get(), 255, 255, 255, GradientStartId);
     PF_ADD_FLOAT_SLIDERX(text.startOpacity.Get(), 0, 100, 0, 100, 100,
-                         PF_Precision_TENTHS, PF_ValueDisplayFlag_PERCENT, gradientFlags, GradientStartOpacityId);
+                         PF_Precision_TENTHS, PF_ValueDisplayFlag_PERCENT, fillFlags, GradientStartOpacityId);
     def = {};
-    def.flags = gradientFlags;
+    def.flags = fillFlags;
     PF_ADD_POINT(text.endPoint.Get(), 90, 50, FALSE, GradientEndPointId);
     def = {};
-    def.flags = gradientFlags;
+    def.flags = fillFlags;
     PF_ADD_COLOR(text.end.Get(), 0, 0, 0, GradientEndId);
     PF_ADD_FLOAT_SLIDERX(text.endOpacity.Get(), 0, 100, 0, 100, 100,
-                         PF_Precision_TENTHS, PF_ValueDisplayFlag_PERCENT, gradientFlags, GradientEndOpacityId);
+                         PF_Precision_TENTHS, PF_ValueDisplayFlag_PERCENT, fillFlags, GradientEndOpacityId);
     def = {};
     PF_END_TOPIC(GradientGroupEndId);
+    PF_ADD_TOPICX(text.textureGroup.Get(), PF_ParamFlag_START_COLLAPSED | fillFlags, TextureGroupId);
+    def = {};
+    def.flags = fillFlags;
+    PF_ADD_LAYER(text.textureLayer.Get(), PF_LayerDefault_NONE, TextureLayerId);
+    def = {};
+    def.flags = fillFlags;
+    PF_ADD_POINT(text.textureOffset.Get(), 0, 0, FALSE, TextureOffsetId);
+    def = {};
+    def.flags = fillFlags;
+    PF_ADD_ANGLE(text.textureRotation.Get(), 0, TextureRotationId);
+    PF_ADD_FLOAT_SLIDERX(text.textureScale.Get(), 1, 2000, 10, 400, 100,
+                         PF_Precision_TENTHS, PF_ValueDisplayFlag_PERCENT, fillFlags, TextureScaleId);
+    PF_ADD_POPUPX(text.textureTiling.Get(), static_cast<int>(stroke::TextureTiling::Random), 1,
+                  text.textureTilingModes.Get(), fillFlags, TextureTilingModeId);
+    def = {};
+    PF_END_TOPIC(TextureGroupEndId);
     def = {};
     PF_ADD_CHECKBOX(text.square.Get(), text.useSquare.Get(), FALSE, 0, SquareCornersId);
+    PF_ADD_FLOAT_SLIDERX(text.threshold.Get(), 0, 255, 0, 255, 128,
+                         PF_Precision_TENTHS, 0, 0, AlphaThresholdId);
+    PF_ADD_CHECKBOXX(text.sharpenAlpha.Get(), FALSE, 0, SharpenAlphaId);
     def = {};
     PF_ADD_CHECKBOX(text.visualWidth.Get(), text.keepVisualWidth.Get(), FALSE, 0, VisualWidthId);
-    PF_ADD_CHECKBOXX(text.sharpenAlpha.Get(), FALSE, 0, SharpenAlphaId);
     PF_ADD_BUTTON(text.compositionPixels.Get(), text.convert.Get(), 0,
                   PF_ParamFlag_SUPERVISE | PF_ParamFlag_CANNOT_TIME_VARY, ConvertToCompositionPixelsId);
     out_data->num_params = ParamCount;
@@ -325,12 +369,12 @@ void ReadAppearance(PF_InData* in_data, PF_ParamDef* const params[], stroke::Set
                     stroke::Point pointOffset)
 {
     const auto mode = params[Mode]->u.pd.value;
-    if (mode >= 1 && mode <= 4) {
+    if (mode >= 1 && mode <= static_cast<int>(stroke::FillMode::Texture)) {
         settings.fillMode = static_cast<stroke::FillMode>(mode);
     }
     settings.alphaThreshold = static_cast<float>(params[AlphaThreshold]->u.fs_d.value);
     settings.squareCorners = params[SquareCorners]->u.bd.value != 0;
-    if (settings.fillMode == stroke::FillMode::SourceColor) {
+    if (settings.fillMode == stroke::FillMode::SourceColor || settings.fillMode == stroke::FillMode::Texture) {
         return;
     }
     ScopedSuite<PF_ColorParamSuite1> colors(in_data->pica_basicP, kPFColorParamSuite,
@@ -349,6 +393,71 @@ void ReadAppearance(PF_InData* in_data, PF_ParamDef* const params[], stroke::Set
         settings.gradientStartOpacity = static_cast<float>(params[GradientStartOpacity]->u.fs_d.value) / 100.0f;
         settings.gradientEndOpacity = static_cast<float>(params[GradientEndOpacity]->u.fs_d.value) / 100.0f;
     }
+}
+
+stroke::TextureMapping MapTexture(PF_InData* in_data, PF_ParamDef* const params[],
+                                  stroke::Point offsetOrigin, stroke::Point renderOrigin,
+                                  A_long textureWidth, A_long textureHeight, double textureAspect)
+{
+    const auto validRatio = [](PF_RationalScale ratio) {
+        return ratio.num > 0 && ratio.den > 0 ? ratio : PF_RationalScale{1, 1};
+    };
+    const auto horizontal = validRatio(in_data->downsample_x);
+    const auto vertical = validRatio(in_data->downsample_y);
+    const double downsampleX = static_cast<double>(horizontal.num) / horizontal.den;
+    const double downsampleY = static_cast<double>(vertical.num) / vertical.den;
+    stroke::TextureMapping mapping{};
+    if (textureWidth <= 0 || textureHeight <= 0) {
+        return mapping;
+    }
+    // Exact ceiling keeps an integral sample count integral at ratios such as one third.
+    const auto sampledExtent = [](A_long extent, PF_RationalScale ratio) {
+        const auto scaled = (static_cast<long long>(extent) * ratio.num + ratio.den - 1) / ratio.den;
+        return static_cast<int>(std::min<long long>(scaled, std::numeric_limits<int>::max()));
+    };
+    mapping.width = sampledExtent(textureWidth, horizontal);
+    mapping.height = sampledExtent(textureHeight, vertical);
+    const double squareSide = std::min(textureWidth, textureHeight);
+    mapping.squarePitchX = squareSide * mapping.width / textureWidth;
+    mapping.squarePitchY = squareSide * mapping.height / textureHeight;
+
+    const ScopedSuite<PF_PointParamSuite1> points(in_data->pica_basicP, kPFPointParamSuite,
+                                                  kPFPointParamSuiteVersion1);
+    const auto offset = ReadPoint(in_data, points, params[TextureOffset], offsetOrigin);
+    const ScopedSuite<PF_AngleParamSuite1> angles(in_data->pica_basicP, kPFAngleParamSuite,
+                                                   kPFAngleParamSuiteVersion1);
+    const auto* rotation = params[TextureRotation];
+    PF_FpLong degrees{};
+    if (!angles || angles->PF_GetFloatingPointValueFromAngleDef(in_data->effect_ref, rotation, &degrees)) {
+        degrees = rotation->u.ad.value / 65536.0;
+    }
+    constexpr double radiansPerDegree = 0.01745329251994329577;
+    const auto radians = std::isfinite(degrees) ? std::remainder(degrees, 360.0) * radiansPerDegree : 0.0;
+    const auto cosine = std::cos(radians);
+    const auto sine = std::sin(radians);
+    const auto percent = params[TextureScale]->u.fs_d.value;
+    const auto scale = std::isfinite(percent) ? std::clamp(percent, 1.0, 2000.0) / 100.0 : 1.0;
+    mapping.tiling = static_cast<stroke::TextureTiling>(params[TextureTilingMode]->u.pd.value);
+    double layerAspect = 1.0;
+    auto projection = stroke::ReadTextureProjection(in_data, layerAspect);
+    for (std::size_t row = 0; row < 9; row += 3) {
+        projection[row] /= downsampleX;
+        projection[row + 1] /= downsampleY;
+        projection[row + 2] -= projection[row] * renderOrigin.x + projection[row + 1] * renderOrigin.y;
+    }
+    const double textureScaleX = mapping.width / (static_cast<double>(textureWidth) * textureAspect * scale);
+    const double textureScaleY = mapping.height / (static_cast<double>(textureHeight) * scale);
+    const double offsetX = offset.x / downsampleX;
+    const double offsetY = offset.y / downsampleY;
+    for (std::size_t i = 0; i < 3; ++i) {
+        const double w = projection[6 + i];
+        const auto x = (projection[i] - offsetX * w) * layerAspect;
+        const auto y = projection[3 + i] - offsetY * w;
+        mapping.transform[i] = (cosine * x + sine * y) * textureScaleX;
+        mapping.transform[3 + i] = (cosine * y - sine * x) * textureScaleY;
+        mapping.transform[6 + i] = w;
+    }
+    return mapping;
 }
 
 bool HasArea(const PF_LRect& rect)
@@ -391,10 +500,13 @@ PF_Err PreRender(PF_InData* in_data, PF_PreRenderExtra* extra)
     };
     std::array<PF_ParamDef, ParamCount> values{};
     std::array<PF_ParamDef*, ParamCount> params{};
-    for (const auto index : renderParams) {
+    const auto checkoutParam = [&](ParamIndex index) -> PF_Err {
         params[index] = &values[index];
-        const PF_Err err = PF_CHECKOUT_PARAM(in_data, index, in_data->current_time,
-                                             in_data->time_step, in_data->time_scale, params[index]);
+        return PF_CHECKOUT_PARAM(in_data, index, in_data->current_time, in_data->time_step,
+                                 in_data->time_scale, params[index]);
+    };
+    for (const auto index : renderParams) {
+        const PF_Err err = checkoutParam(index);
         if (err) {
             return err;
         }
@@ -402,13 +514,50 @@ PF_Err PreRender(PF_InData* in_data, PF_PreRenderExtra* extra)
     // After Effects checks in parameters checked out during Smart Pre-Render.
     auto data = std::make_unique<stroke::Settings>(ReadGeometry(in_data, params.data()));
     auto& settings = *data;
-    ReadAppearance(in_data, params.data(), settings,
-                   {-static_cast<double>(in_data->pre_effect_source_origin_x),
-                    -static_cast<double>(in_data->pre_effect_source_origin_y)});
+    const stroke::Point pointOrigin{-static_cast<double>(in_data->pre_effect_source_origin_x),
+                                    -static_cast<double>(in_data->pre_effect_source_origin_y)};
+    ReadAppearance(in_data, params.data(), settings, pointOrigin);
+    if (settings.fillMode == stroke::FillMode::Texture && settings.width > 0 && settings.opacity > 0) {
+        PF_RenderRequest textureRequest = extra->input->output_request;
+        textureRequest.rect = {0, 0, PF_MAX_WORLD_WIDTH, PF_MAX_WORLD_HEIGHT};
+        textureRequest.channel_mask = PF_ChannelMask_ARGB;
+        textureRequest.preserve_rgb_of_zero_alpha = FALSE;
+        textureRequest.field = PF_Field_FRAME;
+        PF_CheckoutResult texture{};
+        PF_Err err = extra->cb->checkout_layer(in_data->effect_ref, TextureLayer, kTextureCheckout,
+                                              &textureRequest, in_data->current_time, in_data->time_step,
+                                              in_data->time_scale, &texture);
+        if (err) {
+            return err;
+        }
+        // During a bounds-only pass, AE may know the texture dimensions before pixels are available.
+        if (texture.ref_width > 0 && texture.ref_height > 0) {
+            for (const auto index : {TextureOffset, TextureRotation, TextureScale, TextureTilingMode}) {
+                err = checkoutParam(index);
+                if (err) {
+                    return err;
+                }
+            }
+            settings.texture = MapTexture(in_data, params.data(), pointOrigin, {},
+                                          texture.ref_width, texture.ref_height, Ratio(texture.par));
+        }
+    }
     if (extra->cb->GuidMixInPtr) {
         // AE requires a contribution on every pre-render when GUID mixing is enabled.
         const float pixelSize[] = {settings.pixelSizeX, settings.pixelSizeY};
-        const PF_Err err = extra->cb->GuidMixInPtr(in_data->effect_ref, sizeof(pixelSize), pixelSize);
+        PF_Err err = extra->cb->GuidMixInPtr(in_data->effect_ref, sizeof(pixelSize), pixelSize);
+        if (!err && settings.fillMode == stroke::FillMode::Texture) {
+            const auto& texture = settings.texture;
+            const int tile[] = {texture.width, texture.height, static_cast<int>(texture.tiling)};
+            const double squarePitch[] = {texture.squarePitchX, texture.squarePitchY};
+            err = extra->cb->GuidMixInPtr(in_data->effect_ref, sizeof(texture.transform), texture.transform);
+            if (!err) {
+                err = extra->cb->GuidMixInPtr(in_data->effect_ref, sizeof(tile), tile);
+            }
+            if (!err) {
+                err = extra->cb->GuidMixInPtr(in_data->effect_ref, sizeof(squarePitch), squarePitch);
+            }
+        }
         if (err) {
             return err;
         }
@@ -464,7 +613,7 @@ stroke::PixelFormat PixelFormat(short bitDepth)
     }
 }
 
-void RenderWorlds(const PF_EffectWorld* input, PF_EffectWorld& output,
+void RenderWorlds(const PF_EffectWorld* input, const PF_EffectWorld* texture, PF_EffectWorld& output,
                   int inputX, int inputY, int outputX, int outputY,
                   stroke::PixelFormat format, const stroke::Settings& settings)
 {
@@ -475,7 +624,12 @@ void RenderWorlds(const PF_EffectWorld* input, PF_EffectWorld& output,
     }
     const stroke::ImageView destination{output.data, output.rowbytes, output.width, output.height,
                                          outputX, outputY, format};
-    stroke::RenderStroke(source, destination, settings);
+    stroke::ConstImageView textureImage{};
+    if (texture) {
+        textureImage = {texture->data, texture->rowbytes, texture->width, texture->height,
+                        texture->origin_x, texture->origin_y, format};
+    }
+    stroke::RenderStroke(source, destination, settings, textureImage);
 }
 
 PF_Err SmartRender(PF_InData* in_data, PF_SmartRenderExtra* extra, bool useGpu = false)
@@ -489,17 +643,24 @@ PF_Err SmartRender(PF_InData* in_data, PF_SmartRenderExtra* extra, bool useGpu =
     if (err) {
         return err;
     }
+    PF_EffectWorld* texture = nullptr;
+    if (settings->texture.width > 0 && settings->texture.height > 0) {
+        err = extra->cb->checkout_layer_pixels(in_data->effect_ref, kTextureCheckout, &texture);
+        if (err) {
+            return err;
+        }
+    }
     PF_EffectWorld* output = nullptr;
     err = extra->cb->checkout_output(in_data->effect_ref, &output);
     if (!err && output) {
         if (useGpu) {
 #if STROKE_CUDA_ENABLED
-            return stroke::gpu::Render(in_data, *extra->input, input, *output, *settings);
+            return stroke::gpu::Render(in_data, *extra->input, input, texture, *output, *settings);
 #else
             return PF_Err_BAD_CALLBACK_PARAM;
 #endif
         }
-        RenderWorlds(input, *output, input ? input->origin_x : 0, input ? input->origin_y : 0,
+        RenderWorlds(input, texture, *output, input ? input->origin_x : 0, input ? input->origin_y : 0,
                      output->origin_x, output->origin_y,
                      PixelFormat(extra->input->bitdepth), *settings);
     }
@@ -528,13 +689,40 @@ PF_Err FrameSetup(PF_InData* in_data, PF_OutData* out_data, PF_ParamDef* params[
 PF_Err Render(PF_InData* in_data, PF_ParamDef* params[], PF_EffectWorld* output)
 {
     auto settings = ReadGeometry(in_data, params);
-    ReadAppearance(in_data, params, settings,
-                   {static_cast<double>(in_data->output_origin_x),
-                    static_cast<double>(in_data->output_origin_y)});
-    RenderWorlds(&params[Input]->u.ld, *output, in_data->output_origin_x, in_data->output_origin_y,
-                 0, 0, PF_WORLD_IS_DEEP(output) ? stroke::PixelFormat::Argb16
-                                                : stroke::PixelFormat::Argb8, settings);
-    return PF_Err_NONE;
+    const stroke::Point origin{static_cast<double>(in_data->output_origin_x),
+                               static_cast<double>(in_data->output_origin_y)};
+    ReadAppearance(in_data, params, settings, origin);
+    const auto format = PF_WORLD_IS_DEEP(output) ? stroke::PixelFormat::Argb16 : stroke::PixelFormat::Argb8;
+    const auto render = [&](const PF_EffectWorld* texture) {
+        RenderWorlds(&params[Input]->u.ld, texture, *output,
+                     in_data->output_origin_x, in_data->output_origin_y, 0, 0, format, settings);
+    };
+    if (settings.fillMode != stroke::FillMode::Texture || settings.width <= 0 || settings.opacity <= 0) {
+        render(nullptr);
+        return PF_Err_NONE;
+    }
+
+    PF_ParamDef texture{};
+    const PF_Err checkout = PF_CHECKOUT_PARAM(in_data, TextureLayer, in_data->current_time,
+                                              in_data->time_step, in_data->time_scale, &texture);
+    if (checkout) {
+        return checkout;
+    }
+    try {
+        if (texture.u.ld.data) {
+            const auto width = std::lround(texture.u.ld.width / Ratio(in_data->downsample_x));
+            const auto height = std::lround(texture.u.ld.height / Ratio(in_data->downsample_y));
+            settings.texture = MapTexture(in_data, params, {}, origin,
+                                          width, height, Ratio(texture.u.ld.pix_aspect_ratio));
+            settings.texture.width = texture.u.ld.width;
+            settings.texture.height = texture.u.ld.height;
+        }
+        render(&texture.u.ld);
+    } catch (...) {
+        PF_CHECKIN_PARAM(in_data, &texture);
+        throw;
+    }
+    return PF_CHECKIN_PARAM(in_data, &texture);
 }
 
 PF_Err ShowConversionError(PF_OutData* out_data, const UiLabel& message)
@@ -544,7 +732,7 @@ PF_Err ShowConversionError(PF_OutData* out_data, const UiLabel& message)
     return PF_Err_NONE;
 }
 
-PF_Err UpdateGradientUi(PF_InData* in_data, PF_ParamDef* params[])
+PF_Err UpdateFillUi(PF_InData* in_data, PF_ParamDef* params[])
 {
     if (!registeredPluginId || !params || !params[Mode]) {
         return PF_Err_NONE;
@@ -564,17 +752,20 @@ PF_Err UpdateGradientUi(PF_InData* in_data, PF_ParamDef* params[])
     const auto mode = static_cast<stroke::FillMode>(params[Mode]->u.pd.value);
     const bool usePoints = mode == stroke::FillMode::PointGradient;
     const bool useGradient = usePoints || mode == stroke::FillMode::DistanceGradient;
+    const bool useTexture = mode == stroke::FillMode::Texture;
     const struct {
         ParamIndex index;
         bool visible;
-    } gradientControls[] = {
+    } fillControls[] = {
+        {SolidColor, mode == stroke::FillMode::Solid},
         {GradientGroup, useGradient},
         {GradientStartPoint, usePoints}, {GradientStart, useGradient}, {GradientStartOpacity, usePoints},
         {GradientEndPoint, usePoints}, {GradientEnd, useGradient}, {GradientEndOpacity, usePoints},
+        {TextureGroup, useTexture},
     };
 
     // AE's stream visibility is per effect instance and leaves values and keyframes intact.
-    for (const auto& control : gradientControls) {
+    for (const auto& control : fillControls) {
         AEGP_StreamRefH stream = nullptr;
         if (!streams->AEGP_GetNewEffectStreamByIndex(*registeredPluginId, effect, control.index, &stream) &&
             stream) {
@@ -620,7 +811,7 @@ PF_Err UserChangedParam(PF_InData* in_data, PF_OutData* out_data, PF_ParamDef* p
                         const PF_UserChangedParamExtra* extra)
 {
     if (extra && extra->param_index == Mode) {
-        return UpdateGradientUi(in_data, params);
+        return UpdateFillUi(in_data, params);
     }
     if (!extra || extra->param_index != ConvertToCompositionPixels) {
         return PF_Err_NONE;
@@ -696,7 +887,7 @@ extern "C" DllExport PF_Err EffectMain(
                 return UserChangedParam(in_data, out_data, params,
                                         static_cast<const PF_UserChangedParamExtra*>(extra));
             case PF_Cmd_UPDATE_PARAMS_UI:
-                return UpdateGradientUi(in_data, params);
+                return UpdateFillUi(in_data, params);
             case PF_Cmd_SMART_PRE_RENDER:
                 return PreRender(in_data, static_cast<PF_PreRenderExtra*>(extra));
             case PF_Cmd_SMART_RENDER:

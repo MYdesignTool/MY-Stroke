@@ -1,5 +1,7 @@
 #pragma once
 
+#include "StrokeTexture.h"
+
 #include <cstddef>
 
 namespace stroke {
@@ -26,7 +28,7 @@ struct ImageView {
     PixelFormat format = PixelFormat::Argb8;
 };
 
-enum class FillMode { Solid = 1, DistanceGradient = 2, PointGradient = 3, SourceColor = 4 };
+enum class FillMode { Solid = 1, DistanceGradient = 2, PointGradient = 3, SourceColor = 4, Texture = 5 };
 
 struct Color {
     float red;
@@ -60,6 +62,7 @@ struct Settings {
     // Pixel aspect ratio and resolution, independent of visual stroke-width compensation.
     double gradientPixelSizeX = 1.0;
     double gradientPixelSizeY = 1.0;
+    TextureMapping texture{};
 };
 
 // Width and feather are in the same units as the size of one rendered pixel.
@@ -71,6 +74,7 @@ int Padding(const Settings& settings, float pixelSize);
 // Source and destination storage must be separate.
 void RenderStroke(const ConstImageView& source,
                   const ImageView& destination,
-                  const Settings& settings);
+                  const Settings& settings,
+                  const ConstImageView& texture = {});
 
 }  // namespace stroke

@@ -1,5 +1,7 @@
 #pragma once
 
+#include "StrokeTexture.h"
+
 #if !defined(__CUDACC_RTC__)
 #include <type_traits>
 #endif
@@ -63,6 +65,7 @@ struct Settings {
 struct Work {
     Image source;
     Image destination;
+    Image texture;
     Rect seeds;
     Rect output;
     DeviceAddress rowNearest;
@@ -70,12 +73,14 @@ struct Work {
     DeviceAddress envelopeStarts;
     DeviceAddress columnNearest;
     Settings settings;
+    TextureMapping textureMapping;
     Index padY;
 };
 
 static_assert(sizeof(DeviceAddress) == 8 && sizeof(Index) == 4);
 static_assert(sizeof(Image) == 32 && sizeof(Rect) == 16 && sizeof(Settings) == 128);
-static_assert(sizeof(Work) == 264 && alignof(Work) == 8);
+static_assert(sizeof(TextureMapping) == 104);
+static_assert(sizeof(Work) == 400 && alignof(Work) == 8);
 #if !defined(__CUDACC_RTC__)
 static_assert(std::is_standard_layout_v<Work> && std::is_trivial_v<Work>);
 #endif

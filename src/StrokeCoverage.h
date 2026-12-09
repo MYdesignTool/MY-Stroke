@@ -186,6 +186,113 @@ MY_STROKE_COVERAGE_INLINE double StrokeCoverage(double x, double y, double scale
     return hard + Unit(width / pitch) * (feathered - hard);
 }
 
+MY_STROKE_COVERAGE_INLINE double Abs(double value)
+{
+    return value < 0.0 ? -value : value;
+}
+
+MY_STROKE_COVERAGE_INLINE bool FractionalAlpha(double alpha)
+{
+    return alpha > 0.0 && alpha < 1.0;
+}
+
+template<class SampleAlpha>
+MY_STROKE_COVERAGE_INLINE bool CanRefineHorizontalReach(int direction, SampleAlpha sample)
+{
+    // Near the horizontal cutoff, only a continuous alpha contour can add coverage.
+    for (int row = -1; row <= 1; ++row) {
+        if (FractionalAlpha(sample(0, row)) || FractionalAlpha(sample(direction, row))) {
+            return true;
+        }
+    }
+    return false;
+}
+
+template<bool Square, class SampleAlpha>
+MY_STROKE_COVERAGE_INLINE double ContourAdjustment(double dx, double dy, double scaleX, double scaleY,
+                                                   double threshold, SampleAlpha sample)
+{
+    const auto steps = Max(Abs(dx), Abs(dy));
+    const auto rayX = Abs(dx) / steps;
+    const auto rayY = Abs(dy) / steps;
+    const int stepX = dx < 0.0 ? -1 : 1;
+    const int stepY = dy < 0.0 ? -1 : 1;
+    const auto center = sample(0, 0);
+    const auto horizontal = rayX > 0.0 ? sample(stepX, 0) : center;
+    const auto vertical = rayY > 0.0 ? sample(0, stepY) : center;
+    const auto diagonal = rayX > 0.0 && rayY > 0.0 ? sample(stepX, stepY) : center;
+    if (!FractionalAlpha(center) && !FractionalAlpha(horizontal) &&
+        !FractionalAlpha(vertical) && !FractionalAlpha(diagonal)) {
+        return 0.0;
+    }
+    // A lone translucent sample can be a small object instead of the edge of a larger one.
+    const bool horizontalRay = Abs(dx) >= Abs(dy);
+    if (horizontalRay ? (sample(0, -1) <= 0.0 && sample(0, 1) <= 0.0)
+                      : (sample(-1, 0) <= 0.0 && sample(1, 0) <= 0.0)) {
+        return 0.0;
+    }
+
+    // Restrict the local bilinear alpha patch to the ray from the seed toward the sample.
+    const auto linear = rayX * (horizontal - center) + rayY * (vertical - center);
+    const auto quadratic = rayX * rayY * (center - horizontal - vertical + diagonal);
+    if (center + linear + quadratic > threshold || (linear == 0.0 && quadratic == 0.0)) {
+        return 0.0;
+    }
+
+    double crossing;
+    if (quadratic == 0.0) {
+        crossing = Unit((threshold - center) / linear);
+    } else {
+        double inside = 0.0;
+        double outside = 1.0;
+        for (int step = 0; step < 10; ++step) {
+            const auto midpoint = (inside + outside) * 0.5;
+            if (center + midpoint * (linear + midpoint * quadratic) >= threshold) {
+                inside = midpoint;
+            } else {
+                outside = midpoint;
+            }
+        }
+        crossing = (inside + outside) * 0.5;
+    }
+    // The hard seed rectangle starts halfway along the same ray.
+    return (crossing - 0.5) * EdgeDistance<Square>(rayX * scaleX, rayY * scaleY);
+}
+
+template<bool Square>
+MY_STROKE_COVERAGE_INLINE bool WithinRadius(double x, double y, double radius)
+{
+    if constexpr (Square) {
+        return Max(x, y) < radius;
+    } else {
+        return x * x + y * y < radius * radius;
+    }
+}
+
+template<bool Square, class SampleAlpha>
+MY_STROKE_COVERAGE_INLINE double ContouredStrokeCoverage(double dx, double dy, double scaleX, double scaleY,
+                                                        double width, double feather, double threshold,
+                                                        SampleAlpha sample)
+{
+    const auto x = Abs(dx) * scaleX;
+    const auto y = Abs(dy) * scaleY;
+    if (x == 0.0 && y == 0.0) {
+        return StrokeCoverage<Square>(x, y, scaleX, scaleY, width, feather);
+    }
+
+    // Only the outer band can change after the at-most-half-pixel-diameter correction.
+    const auto guard = (scaleX + scaleY) * 0.5;
+    if (width > guard && WithinRadius<Square>(x, y, width - guard)) {
+        return 1.0;
+    }
+    if (!WithinRadius<Square>(Max(0.0, x - scaleX), Max(0.0, y - scaleY), width + feather + guard)) {
+        return 0.0;
+    }
+
+    const auto refinedWidth = width + ContourAdjustment<Square>(dx, dy, scaleX, scaleY, threshold, sample);
+    return refinedWidth > 0.0 ? StrokeCoverage<Square>(x, y, scaleX, scaleY, refinedWidth, feather) : 0.0;
+}
+
 }  // namespace stroke::coverage
 
 #undef MY_STROKE_COVERAGE_INLINE

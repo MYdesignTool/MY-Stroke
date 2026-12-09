@@ -82,7 +82,7 @@ std::string ReadFile(const std::filesystem::path& path)
 }
 
 void Compile(const wchar_t* dll, const wchar_t* source, const wchar_t* types, const wchar_t* coverage,
-             const wchar_t* output, unsigned long architecture)
+             const wchar_t* texture, const wchar_t* output, unsigned long architecture)
 {
     const NvrtcModule nvrtc(dll);
     const auto create = LoadFunction<NvrtcResult (*)(NvrtcProgram*, const char*, const char*, int,
@@ -106,8 +106,9 @@ void Compile(const wchar_t* dll, const wchar_t* source, const wchar_t* types, co
     const auto kernelSource = ReadFile(source);
     const auto typeSource = ReadFile(types);
     const auto coverageSource = ReadFile(coverage);
-    const char* headers[] = {typeSource.c_str(), coverageSource.c_str()};
-    const char* headerNames[] = {"StrokeCudaTypes.h", "StrokeCoverage.h"};
+    const auto textureSource = ReadFile(texture);
+    const char* headers[] = {typeSource.c_str(), coverageSource.c_str(), textureSource.c_str()};
+    const char* headerNames[] = {"StrokeCudaTypes.h", "StrokeCoverage.h", "StrokeTexture.h"};
     Program program{LoadFunction<DestroyProgram>(nvrtc.module, "nvrtcDestroyProgram")};
     check(create(&program.handle, kernelSource.c_str(), "StrokeCudaKernels.cu",
                  static_cast<int>(std::size(headers)), headers, headerNames));
@@ -142,17 +143,18 @@ void Compile(const wchar_t* dll, const wchar_t* source, const wchar_t* types, co
 
 int wmain(int argc, wchar_t* argv[])
 {
-    if (argc != 7) {
-        std::cerr << "Usage: MYStrokeCompileCuda <nvrtc.dll> <kernels.cu> <types.h> <coverage.h> <output.ptx> <architecture>\n";
+    if (argc != 8) {
+        std::cerr << "Usage: MYStrokeCompileCuda <nvrtc.dll> <kernels.cu> <types.h> <coverage.h> "
+                     "<texture.h> <output.ptx> <architecture>\n";
         return 2;
     }
     try {
         wchar_t* end = nullptr;
-        const auto architecture = std::wcstoul(argv[6], &end, 10);
+        const auto architecture = std::wcstoul(argv[7], &end, 10);
         if (!architecture || *end != L'\0') {
             throw std::runtime_error("Invalid CUDA architecture number");
         }
-        Compile(argv[1], argv[2], argv[3], argv[4], argv[5], architecture);
+        Compile(argv[1], argv[2], argv[3], argv[4], argv[5], argv[6], architecture);
         return 0;
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

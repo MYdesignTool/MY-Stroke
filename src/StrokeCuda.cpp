@@ -301,7 +301,7 @@ PF_Err Setdown(PF_GPUDeviceSetdownExtra& extra)
 }
 
 PF_Err Render(PF_InData* in, const PF_SmartRenderInput& request, PF_EffectWorld* source,
-              PF_EffectWorld& destination, const Settings& settings)
+              PF_EffectWorld* texture, PF_EffectWorld& destination, const Settings& settings)
 {
     if (destination.width <= 0 || destination.height <= 0) {
         return PF_Err_NONE;
@@ -321,6 +321,9 @@ PF_Err Render(PF_InData* in, const PF_SmartRenderInput& request, PF_EffectWorld*
 
     cuda::Work work{};
     PF_Err err = ReadWorld(in, *worlds, *devices, source, work.source);
+    if (!err && texture) {
+        err = ReadWorld(in, *worlds, *devices, texture, work.texture);
+    }
     if (!err) {
         err = ReadWorld(in, *worlds, *devices, &destination, work.destination);
     }
@@ -328,6 +331,7 @@ PF_Err Render(PF_InData* in, const PF_SmartRenderInput& request, PF_EffectWorld*
         return err;
     }
     work.settings = DeviceSettings(settings);
+    work.textureMapping = settings.texture;
     return RenderBands(in, *devices, request.device_index, *device, info.command_queuePV, work, settings);
 }
 

@@ -18,7 +18,6 @@ using Coordinate = std::int64_t;
 using coverage::EdgeDistance;
 using coverage::PixelSize;
 using coverage::Positive;
-using coverage::StrokeCoverage;
 using coverage::Unit;
 
 struct Rect {
@@ -339,9 +338,10 @@ Color FillColor(const Settings& settings, const ConstImageView& source, const Ca
 }
 
 template<typename Channel, bool Square>
-void CompositeStroke(const Settings& settings, const ConstImageView& source, std::byte* address,
+void CompositeStroke(const Settings& settings, const ConstImageView& source,
+                     const ConstImageView& textureImage, std::byte* address,
                      const Candidate& seed, const GradientAxis& gradient, Coordinate x, Coordinate y,
-                     double scaleX, double scaleY,
+                     const Rect& sourceBounds, double threshold, double scaleX, double scaleY,
                      double width, double feather, double opacity)
 {
     auto pixel = ReadPixel<Channel>(address);
@@ -351,13 +351,34 @@ void CompositeStroke(const Settings& settings, const ConstImageView& source, std
     }
 
     const auto vertical = std::abs(static_cast<double>(y - seed.row)) * scaleY;
-    const auto coverage = StrokeCoverage<Square>(seed.horizontal, vertical, scaleX, scaleY, width, feather);
+    const auto seedX = static_cast<Coordinate>(source.originX) + seed.column;
+    const auto coverage = coverage::ContouredStrokeCoverage<Square>(
+        static_cast<double>(x - seedX), static_cast<double>(y - seed.row), scaleX, scaleY,
+        width, feather, threshold, [&](int dx, int dy) {
+            return SourceAlpha<Channel>(source, sourceBounds, seedX + dx, seed.row + dy);
+        });
     if (coverage <= 0.0) {
         return;
     }
     const auto pointGradient = settings.fillMode == FillMode::PointGradient;
     auto fraction = pointGradient ? gradient.Fraction(x, y) : 0.0;
-    const auto fillOpacity = pointGradient ? gradient.Opacity(fraction) : 1.0;
+    auto fillOpacity = pointGradient ? gradient.Opacity(fraction) : 1.0;
+    const bool textured = settings.fillMode == FillMode::Texture;
+    TextureSample textureSample{};
+    if (textured) {
+        textureSample = texture::Sample(settings.texture, static_cast<double>(x), static_cast<double>(y),
+            [&](int u, int v) -> TextureSample {
+                const auto column = static_cast<Coordinate>(u) - textureImage.originX;
+                const auto row = static_cast<Coordinate>(v) - textureImage.originY;
+                if (column < 0 || column >= textureImage.width || row < 0 || row >= textureImage.height) {
+                    return {};
+                }
+                const auto texel = ReadPixel<Channel>(PixelAt<Channel>(textureImage, u, v));
+                return {static_cast<float>(Decode(texel[1])), static_cast<float>(Decode(texel[2])),
+                        static_cast<float>(Decode(texel[3])), static_cast<float>(Unit(Decode(texel[0])))};
+            });
+        fillOpacity = textureSample.alpha;
+    }
     const auto strokeAlpha = (1.0 - alpha) * opacity * coverage * fillOpacity;
     if (strokeAlpha <= 0.0) {
         return;
@@ -373,7 +394,8 @@ void CompositeStroke(const Settings& settings, const ConstImageView& source, std
                                                    std::max(0.0, vertical - scaleY * 0.5));
         fraction = Unit(distance / width);
     }
-    const auto color = FillColor<Channel>(settings, source, seed, fraction);
+    const auto color = textured ? Color{textureSample.red, textureSample.green, textureSample.blue}
+                                : FillColor<Channel>(settings, source, seed, fraction);
     const auto composite = [&](Channel channel, float value) {
         const auto original = alpha > 0.0 ? Decode(channel) * alpha : 0.0;
         return Encode<Channel>((original + value * strokeAlpha) / outputAlpha);
@@ -386,7 +408,8 @@ void CompositeStroke(const Settings& settings, const ConstImageView& source, std
 }
 
 template<typename Channel, bool Square>
-void Render(const ConstImageView& source, const ImageView& destination, const Settings& settings)
+void Render(const ConstImageView& source, const ImageView& destination, const Settings& settings,
+            const ConstImageView& textureImage)
 {
     const auto outputBounds = Bounds(destination);
     if (outputBounds.Empty()) {
@@ -396,7 +419,8 @@ void Render(const ConstImageView& source, const ImageView& destination, const Se
     CopyOriginal<Channel>(source, destination, sourceBounds, outputBounds);
     const auto width = Positive(settings.width);
     const auto opacity = Unit(settings.opacity);
-    if (width == 0.0 || opacity == 0.0 || sourceBounds.Empty()) {
+    if (width == 0.0 || opacity == 0.0 || sourceBounds.Empty() ||
+        (settings.fillMode == FillMode::Texture && !textureImage.data)) {
         return;
     }
     const auto threshold = Unit(settings.alphaThreshold / 255.0);
@@ -454,12 +478,18 @@ void Render(const ConstImageView& source, const ImageView& destination, const Se
                 if (seedColumn < 0) {
                     continue;
                 }
-                const auto horizontal = std::abs(static_cast<double>(x - source.originX - seedColumn)) * scaleX;
-                if (horizontal >= width + feather + scaleX) {
+                const auto seedX = static_cast<Coordinate>(source.originX) + seedColumn;
+                const auto seedY = seeds.top + static_cast<Coordinate>(row);
+                const auto horizontal = std::abs(static_cast<double>(x - seedX)) * scaleX;
+                const auto reach = width + feather + scaleX;
+                if (horizontal >= reach &&
+                    (horizontal >= reach + 0.5 * (scaleX + scaleY) ||
+                     !coverage::CanRefineHorizontalReach(x < seedX ? -1 : 1, [&](int dx, int dy) {
+                        return SourceAlpha<Channel>(source, sourceBounds, seedX + dx, seedY + dy);
+                     }))) {
                     continue;
                 }
-                Candidate candidate{seeds.top + static_cast<Coordinate>(row),
-                                    horizontal, seedColumn, output.top};
+                Candidate candidate{seedY, horizontal, seedColumn, output.top};
                 while (!envelope.empty()) {
                     candidate.start = FirstBetter<Square>(envelope.back(), candidate, scaleY,
                                                           output.top, output.bottom);
@@ -481,8 +511,10 @@ void Render(const ConstImageView& source, const ImageView& destination, const Se
                 const auto top = std::max(candidate.start, candidate.row - padY);
                 const auto bottom = std::min(end, candidate.row + padY + 1);
                 for (auto y = top; y < bottom; ++y) {
-                    CompositeStroke<Channel, Square>(settings, source, PixelAt<Channel>(destination, x, y),
-                                                      candidate, gradient, x, y, scaleX, scaleY, width, feather,
+                    CompositeStroke<Channel, Square>(settings, source, textureImage,
+                                                      PixelAt<Channel>(destination, x, y),
+                                                      candidate, gradient, x, y, sourceBounds, threshold,
+                                                      scaleX, scaleY, width, feather,
                                                       opacity);
                 }
             }
@@ -491,12 +523,13 @@ void Render(const ConstImageView& source, const ImageView& destination, const Se
 }
 
 template<typename Channel>
-void RenderFormat(const ConstImageView& source, const ImageView& destination, const Settings& settings)
+void RenderFormat(const ConstImageView& source, const ImageView& destination, const Settings& settings,
+                  const ConstImageView& textureImage)
 {
     if (settings.squareCorners) {
-        Render<Channel, true>(source, destination, settings);
+        Render<Channel, true>(source, destination, settings, textureImage);
     } else {
-        Render<Channel, false>(source, destination, settings);
+        Render<Channel, false>(source, destination, settings, textureImage);
     }
 }
 
@@ -508,27 +541,31 @@ int Padding(const Settings& settings, float pixelSize)
     if (width == 0.0 || Unit(settings.opacity) == 0.0) {
         return 0;
     }
-    // The diagonal bounds the projected sample width for any edge direction.
-    const auto antialias = std::hypot(PixelSize(settings.pixelSizeX), PixelSize(settings.pixelSizeY));
+    // Include a sample footprint and the largest subpixel adjustment of the contour.
+    const auto antialias = 1.5 * std::hypot(PixelSize(settings.pixelSizeX), PixelSize(settings.pixelSizeY));
     const auto radius = width + Positive(settings.feather) + antialias;
     const auto padding = std::ceil(radius / PixelSize(pixelSize));
     return static_cast<int>(std::min(padding, static_cast<double>(std::numeric_limits<int>::max())));
 }
 
-void RenderStroke(const ConstImageView& source, const ImageView& destination, const Settings& settings)
+void RenderStroke(const ConstImageView& source, const ImageView& destination, const Settings& settings,
+                  const ConstImageView& textureImage)
 {
     if (source.format != destination.format) {
         throw std::invalid_argument("Stroke input and output pixel formats must match");
     }
+    if (settings.fillMode == FillMode::Texture && textureImage.data && textureImage.format != destination.format) {
+        throw std::invalid_argument("Stroke texture and output pixel formats must match");
+    }
     switch (destination.format) {
     case PixelFormat::Argb8:
-        RenderFormat<std::uint8_t>(source, destination, settings);
+        RenderFormat<std::uint8_t>(source, destination, settings, textureImage);
         break;
     case PixelFormat::Argb16:
-        RenderFormat<std::uint16_t>(source, destination, settings);
+        RenderFormat<std::uint16_t>(source, destination, settings, textureImage);
         break;
     case PixelFormat::Argb32f:
-        RenderFormat<float>(source, destination, settings);
+        RenderFormat<float>(source, destination, settings, textureImage);
         break;
     }
 }

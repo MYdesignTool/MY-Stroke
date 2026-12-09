@@ -16,7 +16,6 @@ using stroke::coverage::Max;
 using stroke::coverage::Min;
 using stroke::coverage::PixelSize;
 using stroke::coverage::Positive;
-using stroke::coverage::StrokeCoverage;
 using stroke::coverage::Unit;
 
 struct alignas(16) Pixel {
@@ -38,6 +37,11 @@ __device__ Pixel* PixelAt(const Image& image, Coordinate x, Coordinate y)
 {
     auto* data = reinterpret_cast<char*>(image.data);
     return reinterpret_cast<Pixel*>(data + (y - image.originY) * image.rowBytes) + (x - image.originX);
+}
+
+__device__ double SourceAlpha(const Image& source, Coordinate x, Coordinate y)
+{
+    return Contains(source, x, y) ? Unit(PixelAt(source, x, y)->alpha) : 0.0;
 }
 
 __device__ Index* Scratch(DeviceAddress address)
@@ -162,7 +166,12 @@ __device__ void FindColumnSeeds(const Work& work, Index column, Index columns)
             continue;
         }
         const auto later = ReadCandidate(work, x, row, sourceColumn, scaleX);
-        if (later.horizontal >= reach) {
+        const auto seedX = static_cast<Coordinate>(work.source.originX) + sourceColumn;
+        if (later.horizontal >= reach &&
+            (later.horizontal >= reach + 0.5 * (scaleX + scaleY) ||
+             !stroke::coverage::CanRefineHorizontalReach(x < seedX ? -1 : 1, [&](int dx, int dy) {
+                return SourceAlpha(work.source, seedX + dx, later.y + dy);
+             }))) {
             continue;
         }
 
@@ -201,11 +210,6 @@ __device__ void FindColumnSeeds(const Work& work, Index column, Index columns)
                 y >= seedY - work.padY && y <= seedY + work.padY ? row : -1;
         }
     }
-}
-
-__device__ double SourceAlpha(const Image& source, Coordinate x, Coordinate y)
-{
-    return Contains(source, x, y) ? Unit(PixelAt(source, x, y)->alpha) : 0.0;
 }
 
 __device__ double RampSlope(double before, double center, double after)
@@ -284,7 +288,12 @@ __device__ Pixel CompositeStroke(const Work& work, Pixel pixel, Coordinate x, Co
     const auto scaleY = PixelSize(settings.pixelSizeY);
     const auto dx = fabs(static_cast<double>(x - seedX)) * scaleX;
     const auto dy = fabs(static_cast<double>(y - seedY)) * scaleY;
-    const auto coverage = StrokeCoverage<Square>(dx, dy, scaleX, scaleY, width, Positive(settings.feather));
+    const auto coverage = stroke::coverage::ContouredStrokeCoverage<Square>(
+        static_cast<double>(x - seedX), static_cast<double>(y - seedY), scaleX, scaleY,
+        width, Positive(settings.feather), Unit(settings.alphaThreshold / 255.0),
+        [&](int offsetX, int offsetY) {
+            return SourceAlpha(work.source, seedX + offsetX, seedY + offsetY);
+        });
     if (coverage <= 0.0) {
         return pixel;
     }
@@ -295,6 +304,20 @@ __device__ Pixel CompositeStroke(const Work& work, Pixel pixel, Coordinate x, Co
         fraction = PointFraction(settings, x, y);
         fillOpacity = Unit(settings.gradientStartOpacity) * (1.0 - fraction) +
                       Unit(settings.gradientEndOpacity) * fraction;
+    }
+    const bool textured = settings.fillMode == 5;
+    stroke::TextureSample textureSample{};
+    if (textured) {
+        textureSample = stroke::texture::Sample(work.textureMapping,
+            static_cast<double>(x), static_cast<double>(y),
+            [&](int u, int v) -> stroke::TextureSample {
+                if (!Contains(work.texture, u, v)) {
+                    return {};
+                }
+                const auto texel = *PixelAt(work.texture, u, v);
+                return {texel.red, texel.green, texel.blue, static_cast<float>(Unit(texel.alpha))};
+            });
+        fillOpacity = textureSample.alpha;
     }
     const auto strokeAlpha = (1.0 - alpha) * opacity * coverage * fillOpacity;
     if (strokeAlpha <= 0.0) {
@@ -310,7 +333,8 @@ __device__ Pixel CompositeStroke(const Work& work, Pixel pixel, Coordinate x, Co
         const auto distance = EdgeDistance<Square>(Max(0.0, dx - scaleX * 0.5), Max(0.0, dy - scaleY * 0.5));
         fraction = Unit(distance / width);
     }
-    const auto color = FillColor(work, seedX, seedY, fraction);
+    const auto color = textured ? Color{textureSample.red, textureSample.green, textureSample.blue}
+                                : FillColor(work, seedX, seedY, fraction);
     return {CompositeChannel(pixel.blue, color.blue, alpha, strokeAlpha, outputAlpha),
             CompositeChannel(pixel.green, color.green, alpha, strokeAlpha, outputAlpha),
             CompositeChannel(pixel.red, color.red, alpha, strokeAlpha, outputAlpha),
@@ -324,7 +348,8 @@ __device__ Pixel RenderPixel(const Work& work, Coordinate x, Coordinate y, Index
     auto pixel = hasOriginal ? *PixelAt(work.source, x, y) : Pixel{};
     const auto width = Positive(work.settings.width);
     const auto opacity = Unit(work.settings.opacity);
-    if (width == 0.0 || opacity == 0.0) {
+    if (width == 0.0 || opacity == 0.0 ||
+        (work.settings.fillMode == 5 && work.texture.data == 0)) {
         return pixel;
     }
 

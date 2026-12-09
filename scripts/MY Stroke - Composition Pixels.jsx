@@ -5,8 +5,12 @@
     var compositingGroup = 'ADBE Effect Built In Params';
     var effectOpacity = 'ADBE Effect Mask Opacity';
     var controlIds = ['0001', '0002', '0003', '0004', '0005', '0006', '0008', '0009', '0011', '0012'];
+    var solidColorControlIndex = 2;
     var sharpenId = strokeMatch + '-0013';
     var gradientIds = ['0015', '0016', '0017', '0018'];
+    var textureLayerId = strokeMatch + '-0019';
+    var textureOffsetId = strokeMatch + '-0020';
+    var textureControlIds = ['0022', '0023', '0024'];
     var useChinese = typeof myStrokeUseChinese === 'undefined' ?
         app.isoLanguage === 'zh_CN' : myStrokeUseChinese;
 
@@ -25,7 +29,8 @@
                 require(!property.canSetExpression || !property.expressionEnabled,
                     'The selected layer has enabled expressions. Precomposing would change their layer or composition context.',
                     '所选图层有启用的表达式，预合成会改变表达式的图层或合成上下文。');
-                if (property.propertyValueType === PropertyValueType.LAYER_INDEX) {
+                if (property.propertyValueType === PropertyValueType.LAYER_INDEX &&
+                    property.matchName !== textureLayerId) {
                     require(property.numKeys === 0 && property.value <= 0,
                         'An effect on the selected layer references another layer in this composition.',
                         '所选图层的效果引用了当前合成中的其他图层。');
@@ -267,7 +272,7 @@
             require(i === effects.numProperties,
                 'To move an existing stroke, keep one MY Stroke and place it last in the effect stack.',
                 '如要迁移现有描边，请仅保留一个 MY Stroke 并把它放在效果列表末尾。');
-            result = { index: i, name: effect.name, enabled: effect.enabled && layer.effectsActive, controls: [], gradient: [] };
+            result = { name: effect.name, enabled: effect.enabled && layer.effectsActive, controls: [], gradient: [] };
             for (var j = 0; j < controlIds.length; ++j) {
                 result.controls.push(readControl(effect.property(strokeMatch + '-' + controlIds[j])));
             }
@@ -276,6 +281,22 @@
             for (var g = 0; g < gradientIds.length; ++g) {
                 var parameter = effect.property(strokeMatch + '-' + gradientIds[g]);
                 result.gradient.push(parameter ? readControl(parameter, g % 2 === 0) : null);
+            }
+            var textureLayer = effect.property(textureLayerId);
+            var textureOffset = effect.property(textureOffsetId);
+            if (textureLayer && textureOffset) {
+                var index = textureLayer.value;
+                var texture = index > 0 ? layer.containingComp.layer(index) : null;
+                result.texture = {
+                    layerId: texture ? texture.id : 0,
+                    self: texture && texture.id === layer.id,
+                    offset: readControl(textureOffset, true),
+                    controls: []
+                };
+                for (var t = 0; t < textureControlIds.length; ++t) {
+                    var textureControl = effect.property(strokeMatch + '-' + textureControlIds[t]);
+                    result.texture.controls.push(textureControl ? readControl(textureControl) : null);
+                }
             }
             var compositing = effect.property(compositingGroup);
             if (compositing) {
@@ -306,9 +327,26 @@
         if (!existing) { return; }
         if (existing.name !== 'Contour Studio') { stroke.name = existing.name; }
         var mode = stroke.property(strokeMatch + '-' + controlIds[0]);
-        // AE scripting cannot write hidden properties. Expose the gradient controls during the copy.
+        if (existing.texture) {
+            mode.setValue(5);
+            var texture = existing.texture.self ? outerLayer :
+                (existing.texture.layerId ? app.project.layerByID(existing.texture.layerId) : null);
+            stroke.property(textureLayerId).setValue(texture ? texture.index : 0);
+            writeControl(stroke.property(textureOffsetId), existing.texture.offset);
+            for (var t = 0; t < textureControlIds.length; ++t) {
+                var textureControl = existing.texture.controls[t];
+                if (textureControl) {
+                    writeControl(stroke.property(strokeMatch + '-' + textureControlIds[t]), textureControl);
+                }
+            }
+        }
+        // Expose each set of controls before writing it through AE scripting.
+        mode.setValue(1);
+        writeControl(stroke.property(strokeMatch + '-' + controlIds[solidColorControlIndex]),
+            existing.controls[solidColorControlIndex]);
         mode.setValue(3);
         for (var i = 1; i < controlIds.length; ++i) {
+            if (i === solidColorControlIndex) { continue; }
             writeControl(stroke.property(strokeMatch + '-' + controlIds[i]), existing.controls[i]);
         }
         for (var g = 0; g < gradientIds.length; ++g) {
@@ -405,7 +443,10 @@
             var usedShape = canUseShape && addSolidShape(precomp, inner);
             applyStroke(outer, existing, opaque && !usedShape);
             if (existing) {
-                inner.property(effectGroup).property(existing.index).remove();
+                // AE can drop the original effect when its layer reference crosses the precomp boundary.
+                var innerEffects = inner.property(effectGroup);
+                var oldStroke = innerEffects.numProperties ? innerEffects.property(strokeMatch) : null;
+                if (oldStroke) { oldStroke.remove(); }
             }
             outer.selected = true;
         } finally {

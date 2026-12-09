@@ -79,6 +79,163 @@ bool Near(float first, float second)
     return std::abs(first - second) < 0.000002f;
 }
 
+void TestSubpixelContour()
+{
+    constexpr double slope = 0.44;
+    constexpr double intercept = 17.13;
+    constexpr float width = 5.0f;
+    const auto halfPlaneAlpha = [slope](int x, int y, double edge) {
+        double covered = 0.0;
+        for (int i = 0; i < 32; ++i) {
+            const auto bound = slope * (x + (i + 0.5) / 32.0) + edge;
+            covered += std::clamp(y + 1.0 - bound, 0.0, 1.0);
+        }
+        return static_cast<float>(covered / 32.0);
+    };
+    Image<float> source(0, 0, 72, 64);
+    Image<float> thresholded(0, 0, 72, 64);
+    Image<float> soft(0, 0, 72, 64);
+    Image<float> hard(0, 0, 72, 64);
+    auto settings = stroke::Settings{};
+    settings.width = width;
+    settings.feather = 0;
+    for (int y = 0; y < source.height; ++y) {
+        for (int x = 0; x < source.width; ++x) {
+            const float alpha = halfPlaneAlpha(x, y, intercept);
+            source.At(x, y) = {alpha, 1.0f, 1.0f, 1.0f};
+            thresholded.At(x, y) = {alpha >= settings.alphaThreshold / 255.0f ? 1.0f : 0.0f,
+                                    1.0f, 1.0f, 1.0f};
+        }
+    }
+    stroke::RenderStroke(source.Input(), soft.Output(), settings);
+    stroke::RenderStroke(thresholded.Input(), hard.Output(), settings);
+    const auto expectedEdge = intercept - width * std::hypot(1.0, slope);
+    double softError = 0.0;
+    double hardError = 0.0;
+    for (int x = 8; x < 64; ++x) {
+        const auto middle = static_cast<int>(slope * x + expectedEdge);
+        for (int y = middle - 2; y <= middle + 2; ++y) {
+            const auto expected = halfPlaneAlpha(x, y, expectedEdge);
+            softError += std::abs(soft.At(x, y)[0] - expected);
+            hardError += std::abs(hard.At(x, y)[0] - expected);
+        }
+    }
+    Check(softError < 0.6 * hardError, "Subpixel contour left excessive stair-step error on a slanted matte");
+    Check(soft.At(50, 60) == source.At(50, 60), "Contour refinement changed an opaque source pixel");
+}
+
+void TestLayerTexture()
+{
+    Image<float> source(0, 0, 1, 1);
+    Image<float> output(-3, -1, 7, 3, 2);
+    Image<float> tile(0, 0, 2, 1, 1);
+    source.At(0, 0) = {1.0f, 0.0f, 1.0f, 0.0f};
+    tile.At(0, 0) = {1.0f, 1.0f, 0.0f, 0.0f};
+    tile.At(1, 0) = {0.5f, 0.0f, 0.0f, 1.0f};
+    auto settings = stroke::Settings{};
+    settings.fillMode = stroke::FillMode::Texture;
+    settings.width = 3.0f;
+    settings.feather = 0.0f;
+    settings.texture = {{1, 0, 0, 0, 1, 0, 0, 0, 1}, 2, 1};
+    stroke::RenderStroke(source.Input(), output.Output(), settings, tile.Input());
+    Check(output.At(-2, 0) == tile.At(0, 0) && output.At(-1, 0) == tile.At(1, 0),
+          "Layer texture failed to tile in negative render coordinates");
+    Check(output.At(0, 0) == source.At(0, 0), "Layer texture changed original opaque color");
+
+    settings.texture.transform[2] = 0.5;
+    stroke::RenderStroke(source.Input(), output.Output(), settings, tile.Input());
+    const auto pixel = output.At(-1, 0);
+    Check(Near(pixel[0], 0.75f) && Near(pixel[1], 2.0f / 3.0f) && Near(pixel[3], 1.0f / 3.0f),
+          "Texture bilinear interpolation did not preserve straight color across a translucent seam");
+
+    stroke::RenderStroke(source.Input(), output.Output(), settings);
+    Check(output.At(-1, 0)[0] == 0.0f && output.At(0, 0) == source.At(0, 0),
+          "Unselected texture did not pass the source through");
+}
+
+void TestTextureTileModes()
+{
+    using Tiling = stroke::TextureTiling;
+    stroke::TextureMapping mapping{{1, 0, 0, 0, 1, 0, 0, 0, 1}, 4, 4, Tiling::Repeat};
+    const auto read = [](int x, int y) {
+        return stroke::TextureSample{static_cast<float>(10 * y + x), 0.0f, 0.0f, 1.0f};
+    };
+    const auto sample = [&](Tiling mode, double x, double y) {
+        mapping.tiling = mode;
+        return stroke::texture::Sample(mapping, x, y, read).red;
+    };
+
+    Check(sample(static_cast<Tiling>(0), -4, 1) == sample(Tiling::Repeat, -4, 1),
+          "Zero-valued tiling did not preserve the Repeat default");
+    Check(sample(Tiling::Repeat, 4, 1) == 10.0f && sample(Tiling::Repeat, 4, 5) == 10.0f,
+          "Repeat changed the original tile pitch");
+    Check(sample(Tiling::CheckerFlipH, 4, 1) == 13.0f && sample(Tiling::CheckerFlipH, -4, 1) == 13.0f &&
+          sample(Tiling::CheckerFlipH, 4, 5) == 10.0f,
+          "Horizontal checker reflection or negative parity was wrong");
+    Check(sample(Tiling::CheckerFlipV, 4, 1) == 20.0f && sample(Tiling::CheckerFlipV, 4, 5) == 10.0f,
+          "Vertical checker reflection was wrong");
+    Check(Near(sample(Tiling::CheckerFlipV, -1e-16, 0), 0.0f),
+          "A subpixel coordinate immediately before zero selected the wrong reflected tile");
+    Check(sample(Tiling::Unfold, 4, 1) == 13.0f && sample(Tiling::Unfold, 0, 5) == 20.0f &&
+          sample(Tiling::Unfold, 4, 5) == 23.0f, "Unfold did not mirror both axes independently");
+    Check(sample(Tiling::Checker180, 4, 1) == 23.0f && sample(Tiling::Checker180, 4, 5) == 10.0f,
+          "Half-turn checker orientation was wrong");
+    Check(sample(Tiling::CheckerFlip45, 4, 1) == 1.0f, "Diagonal checker reflection was wrong");
+    Check(sample(Tiling::Checker90CCW, 4, 1) == 2.0f && sample(Tiling::Checker90CW, 4, 1) == 31.0f,
+          "Quarter-turn checker orientations were swapped");
+    Check(sample(Tiling::Rosette, 4, 1) == 31.0f && sample(Tiling::Rosette, 0, 5) == 2.0f &&
+          sample(Tiling::Rosette, 4, 5) == 23.0f, "Rosette did not use a four-orientation group");
+
+    const auto randomValue = sample(Tiling::Random, -8, 1);
+    bool hasDifferentOrientation = false;
+    for (int tile = -3; tile <= 3; ++tile) {
+        hasDifferentOrientation |= sample(Tiling::Random, tile * 4, 1) != randomValue;
+    }
+    Check(hasDifferentOrientation && sample(Tiling::Random, -8, 1) == randomValue,
+          "Random tiling did not vary geometrically or changed after sampling a different tile");
+
+    mapping.height = 2;
+    Check(sample(Tiling::Checker90CW, 2, 0) == 10.0f && sample(Tiling::Checker90CW, 4, 0) == 0.0f &&
+          sample(Tiling::CheckerFlipH, 4, 0) == 3.0f,
+          "Quarter-turn modes did not use the largest top-left square or axis mirrors cropped the tile");
+    mapping.width = 2;
+    mapping.height = 4;
+    Check(sample(Tiling::Checker90CW, 2, 0) == 10.0f && sample(Tiling::CheckerFlipV, 2, 0) == 30.0f,
+          "Square tiling or full-height reflection failed for a portrait texture");
+
+    // An 8x6 texture sampled at half horizontal resolution retains its original 6x6 crop as 3x6 samples.
+    mapping.width = 4;
+    mapping.height = 6;
+    mapping.squarePitchX = 3.0;
+    mapping.squarePitchY = 6.0;
+    Check(sample(Tiling::Repeat, 3, 5) == 53.0f && sample(Tiling::CheckerFlip45, 2, 5) == 52.0f &&
+          sample(Tiling::CheckerFlip45, 6, 5) == 50.0f,
+          "Anisotropic sampling changed the texture crop or repeat pitch");
+    Check(Near(sample(Tiling::CheckerFlip45, 3, 2), 5.75f) &&
+          Near(sample(Tiling::Checker90CW, 3, 2), 45.75f) &&
+          Near(sample(Tiling::Checker90CCW, 3, 2), 6.25f),
+          "Anisotropic tiling applied a diagonal or rotation in preview pixels instead of source pixels");
+
+    mapping.squarePitchX = 3.5;
+    Check(Near(sample(Tiling::CheckerFlip45, -2.95, 2), sample(Tiling::CheckerFlip45, 4.05, 2)) &&
+          Near(sample(Tiling::CheckerFlip45, 4.05, 2), sample(Tiling::CheckerFlip45, 11.05, 2)),
+          "Fractional texture periods changed phase or filtering from one checker pair to the next");
+
+    mapping.width = 2;
+    mapping.height = 1;
+    mapping.tiling = Tiling::CheckerFlipH;
+    const auto translucent = [](int x, int) {
+        return x == 0 ? stroke::TextureSample{1.0f, 0.0f, 0.0f, 1.0f}
+                      : stroke::TextureSample{0.0f, 0.0f, 1.0f, 0.5f};
+    };
+    const auto mirrorEdge = stroke::texture::Sample(mapping, 1.5, 0, translucent);
+    Check(mirrorEdge.alpha == 0.5f && mirrorEdge.red == 0.0f && mirrorEdge.blue == 1.0f,
+          "Bilinear sampling crossed a reflected seam on the wrong side of the tile");
+    const auto crossing = stroke::texture::Sample(mapping, 1.5, 0.5, translucent);
+    Check(Near(crossing.alpha, 0.75f) && Near(crossing.red, 2.0f / 3.0f) && Near(crossing.blue, 1.0f / 3.0f),
+          "Double-seam filtering mixed straight RGB without weighting by texture alpha");
+}
+
 stroke::Settings OnePixelStroke()
 {
     stroke::Settings settings;
@@ -516,6 +673,9 @@ int main()
 {
     try {
         TestCompositionAndBounds();
+        TestSubpixelContour();
+        TestLayerTexture();
+        TestTextureTileModes();
         TestStraightAlphaOnPartialPixels();
         TestCornersFeatherAndPixelSize();
         TestNativeAndMagnifiedCoverage();
