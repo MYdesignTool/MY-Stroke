@@ -11,7 +11,7 @@
 #include "StrokeConfig.h"
 #include "StrokeRender.h"
 #include "StrokeSuites.h"
-#include "StrokeTextureProjection.h"
+#include "StrokeLayerProjection.h"
 #if STROKE_CUDA_ENABLED
 #include "StrokeCuda.h"
 #endif
@@ -60,6 +60,8 @@ enum ParamIndex {
     SharpenAlpha,
     VisualWidth,
     ConvertToCompositionPixels,
+    GradientReferenceFirst,
+    GradientReferenceLast = GradientReferenceFirst + 8,
     ParamCount,
 };
 
@@ -90,11 +92,13 @@ enum ParamId {
     TextureScaleId = 23,
     TextureTilingModeId = 24,
     TextureGroupEndId = 25,
+    GradientReferenceFirstId = 26,
 };
 
 constexpr A_long kInputCheckout = 0;
 constexpr A_long kTextureCheckout = 1;
 constexpr float kMinVisualScale = 0.05f;
+constexpr float kReferenceLimit = 1.0e12f;
 
 // Native effect controls in this SDK take platform-encoded narrow strings.
 UINT ChineseControlCodePage()
@@ -172,7 +176,7 @@ const UiLabels& Labels()
     return labels;
 }
 
-static_assert(STROKE_VERSION == PF_VERSION(1, 6, 1, PF_Stage_RELEASE, 1));
+static_assert(STROKE_VERSION == PF_VERSION(1, 6, 3, PF_Stage_RELEASE, 1));
 static_assert(STROKE_OUT_FLAGS == (PF_OutFlag_DEEP_COLOR_AWARE | PF_OutFlag_I_EXPAND_BUFFER |
                                    PF_OutFlag_SEND_UPDATE_PARAMS_UI | PF_OutFlag_I_DO_DIALOG));
 static_assert(STROKE_OUT_FLAGS2 ==
@@ -233,7 +237,7 @@ PF_Err ParamsSetup(PF_InData* in_data, PF_OutData* out_data)
     PF_ADD_COLOR(text.solidColor.Get(), 255, 255, 255, SolidColorId);
     PF_ADD_TOPICX(text.gradient.Get(), PF_ParamFlag_START_COLLAPSED | fillFlags, GradientGroupId);
     def = {};
-    def.flags = fillFlags;
+    def.flags = fillFlags | PF_ParamFlag_SUPERVISE;
     PF_ADD_POINT(text.startPoint.Get(), 10, 50, FALSE, GradientStartPointId);
     def = {};
     def.flags = fillFlags;
@@ -241,7 +245,7 @@ PF_Err ParamsSetup(PF_InData* in_data, PF_OutData* out_data)
     PF_ADD_FLOAT_SLIDERX(text.startOpacity.Get(), 0, 100, 0, 100, 100,
                          PF_Precision_TENTHS, PF_ValueDisplayFlag_PERCENT, fillFlags, GradientStartOpacityId);
     def = {};
-    def.flags = fillFlags;
+    def.flags = fillFlags | PF_ParamFlag_SUPERVISE;
     PF_ADD_POINT(text.endPoint.Get(), 90, 50, FALSE, GradientEndPointId);
     def = {};
     def.flags = fillFlags;
@@ -275,6 +279,13 @@ PF_Err ParamsSetup(PF_InData* in_data, PF_OutData* out_data)
     PF_ADD_CHECKBOX(text.visualWidth.Get(), text.keepVisualWidth.Get(), FALSE, 0, VisualWidthId);
     PF_ADD_BUTTON(text.compositionPixels.Get(), text.convert.Get(), 0,
                   PF_ParamFlag_SUPERVISE | PF_ParamFlag_CANNOT_TIME_VARY, ConvertToCompositionPixelsId);
+    for (auto index = 0; index <= GradientReferenceLast - GradientReferenceFirst; ++index) {
+        def = {};
+        def.flags = PF_ParamFlag_CANNOT_TIME_VARY;
+        def.ui_flags = PF_PUI_INVISIBLE;
+        PF_ADD_FLOAT_SLIDER("Gradient Reference", -kReferenceLimit, kReferenceLimit, -1, 1, 0, 0,
+                            PF_Precision_TEN_THOUSANDTHS, 0, 0, GradientReferenceFirstId + index);
+    }
     out_data->num_params = ParamCount;
     return PF_Err_NONE;
 }
@@ -365,8 +376,37 @@ stroke::Point ReadPoint(PF_InData* in_data, const ScopedSuite<PF_PointParamSuite
     return {param->u.td.x_value / fixedUnit + offset.x, param->u.td.y_value / fixedUnit + offset.y};
 }
 
+PF_RationalScale ValidDownsample(PF_RationalScale ratio)
+{
+    return ratio.num > 0 && ratio.den > 0 ? ratio : PF_RationalScale{1, 1};
+}
+
+std::array<double, 9> ReadGradientReference(PF_ParamDef* const params[])
+{
+    std::array<double, 9> pose{};
+    for (std::size_t i = 0; i < pose.size(); ++i) {
+        if (const auto* parameter = params[GradientReferenceFirst + i]) {
+            pose[i] = parameter->u.fs_d.value;
+        }
+    }
+    return pose;
+}
+
+std::array<double, 9> RenderProjection(PF_InData* in_data, double downsampleX, double downsampleY,
+                                       stroke::Point renderOrigin, stroke::ProjectionSpace space, double& aspect,
+                                       const std::array<double, 9>& reference = stroke::projection::singular)
+{
+    auto projection = stroke::ReadLayerProjection(in_data, aspect, space, reference);
+    for (std::size_t row = 0; row < 9; row += 3) {
+        projection[row] /= downsampleX;
+        projection[row + 1] /= downsampleY;
+        projection[row + 2] -= projection[row] * renderOrigin.x + projection[row + 1] * renderOrigin.y;
+    }
+    return projection;
+}
+
 void ReadAppearance(PF_InData* in_data, PF_ParamDef* const params[], stroke::Settings& settings,
-                    stroke::Point pointOffset)
+                    stroke::Point pointOffset, stroke::Point renderOrigin)
 {
     const auto mode = params[Mode]->u.pd.value;
     if (mode >= 1 && mode <= static_cast<int>(stroke::FillMode::Texture)) {
@@ -392,6 +432,18 @@ void ReadAppearance(PF_InData* in_data, PF_ParamDef* const params[], stroke::Set
         settings.gradientEndPoint = ReadPoint(in_data, points, params[GradientEndPoint], pointOffset);
         settings.gradientStartOpacity = static_cast<float>(params[GradientStartOpacity]->u.fs_d.value) / 100.0f;
         settings.gradientEndOpacity = static_cast<float>(params[GradientEndOpacity]->u.fs_d.value) / 100.0f;
+        const auto horizontal = ValidDownsample(in_data->downsample_x);
+        const auto vertical = ValidDownsample(in_data->downsample_y);
+        const double downsampleX = static_cast<double>(horizontal.num) / horizontal.den;
+        const double downsampleY = static_cast<double>(vertical.num) / vertical.den;
+        double aspect{};
+        settings.gradientTransform = RenderProjection(in_data, downsampleX, downsampleY, renderOrigin,
+                                                      stroke::ProjectionSpace::ReferenceFrame, aspect,
+                                                      ReadGradientReference(params));
+        for (std::size_t column = 0; column < 3; ++column) {
+            settings.gradientTransform[column] *= downsampleX;
+            settings.gradientTransform[3 + column] *= downsampleY;
+        }
     }
 }
 
@@ -399,11 +451,8 @@ stroke::TextureMapping MapTexture(PF_InData* in_data, PF_ParamDef* const params[
                                   stroke::Point offsetOrigin, stroke::Point renderOrigin,
                                   A_long textureWidth, A_long textureHeight, double textureAspect)
 {
-    const auto validRatio = [](PF_RationalScale ratio) {
-        return ratio.num > 0 && ratio.den > 0 ? ratio : PF_RationalScale{1, 1};
-    };
-    const auto horizontal = validRatio(in_data->downsample_x);
-    const auto vertical = validRatio(in_data->downsample_y);
+    const auto horizontal = ValidDownsample(in_data->downsample_x);
+    const auto vertical = ValidDownsample(in_data->downsample_y);
     const double downsampleX = static_cast<double>(horizontal.num) / horizontal.den;
     const double downsampleY = static_cast<double>(vertical.num) / vertical.den;
     stroke::TextureMapping mapping{};
@@ -439,12 +488,8 @@ stroke::TextureMapping MapTexture(PF_InData* in_data, PF_ParamDef* const params[
     const auto scale = std::isfinite(percent) ? std::clamp(percent, 1.0, 2000.0) / 100.0 : 1.0;
     mapping.tiling = static_cast<stroke::TextureTiling>(params[TextureTilingMode]->u.pd.value);
     double layerAspect = 1.0;
-    auto projection = stroke::ReadTextureProjection(in_data, layerAspect);
-    for (std::size_t row = 0; row < 9; row += 3) {
-        projection[row] /= downsampleX;
-        projection[row + 1] /= downsampleY;
-        projection[row + 2] -= projection[row] * renderOrigin.x + projection[row + 1] * renderOrigin.y;
-    }
+    const auto projection = RenderProjection(in_data, downsampleX, downsampleY, renderOrigin,
+                                             stroke::ProjectionSpace::Layer, layerAspect);
     const double textureScaleX = mapping.width / (static_cast<double>(textureWidth) * textureAspect * scale);
     const double textureScaleY = mapping.height / (static_cast<double>(textureHeight) * scale);
     const double offsetX = offset.x / downsampleX;
@@ -511,12 +556,19 @@ PF_Err PreRender(PF_InData* in_data, PF_PreRenderExtra* extra)
             return err;
         }
     }
+    if (params[Mode]->u.pd.value == static_cast<int>(stroke::FillMode::PointGradient)) {
+        for (int index = GradientReferenceFirst; index <= GradientReferenceLast; ++index) {
+            if (const auto err = checkoutParam(static_cast<ParamIndex>(index))) {
+                return err;
+            }
+        }
+    }
     // After Effects checks in parameters checked out during Smart Pre-Render.
     auto data = std::make_unique<stroke::Settings>(ReadGeometry(in_data, params.data()));
     auto& settings = *data;
     const stroke::Point pointOrigin{-static_cast<double>(in_data->pre_effect_source_origin_x),
                                     -static_cast<double>(in_data->pre_effect_source_origin_y)};
-    ReadAppearance(in_data, params.data(), settings, pointOrigin);
+    ReadAppearance(in_data, params.data(), settings, pointOrigin, {});
     if (settings.fillMode == stroke::FillMode::Texture && settings.width > 0 && settings.opacity > 0) {
         PF_RenderRequest textureRequest = extra->input->output_request;
         textureRequest.rect = {0, 0, PF_MAX_WORLD_WIDTH, PF_MAX_WORLD_HEIGHT};
@@ -546,6 +598,10 @@ PF_Err PreRender(PF_InData* in_data, PF_PreRenderExtra* extra)
         // AE requires a contribution on every pre-render when GUID mixing is enabled.
         const float pixelSize[] = {settings.pixelSizeX, settings.pixelSizeY};
         PF_Err err = extra->cb->GuidMixInPtr(in_data->effect_ref, sizeof(pixelSize), pixelSize);
+        if (!err && settings.fillMode == stroke::FillMode::PointGradient) {
+            const auto& transform = settings.gradientTransform;
+            err = extra->cb->GuidMixInPtr(in_data->effect_ref, sizeof(transform), transform.data());
+        }
         if (!err && settings.fillMode == stroke::FillMode::Texture) {
             const auto& texture = settings.texture;
             const int tile[] = {texture.width, texture.height, static_cast<int>(texture.tiling)};
@@ -691,7 +747,7 @@ PF_Err Render(PF_InData* in_data, PF_ParamDef* params[], PF_EffectWorld* output)
     auto settings = ReadGeometry(in_data, params);
     const stroke::Point origin{static_cast<double>(in_data->output_origin_x),
                                static_cast<double>(in_data->output_origin_y)};
-    ReadAppearance(in_data, params, settings, origin);
+    ReadAppearance(in_data, params, settings, {}, origin);
     const auto format = PF_WORLD_IS_DEEP(output) ? stroke::PixelFormat::Argb16 : stroke::PixelFormat::Argb8;
     const auto render = [&](const PF_EffectWorld* texture) {
         RenderWorlds(&params[Input]->u.ld, texture, *output,
@@ -807,9 +863,73 @@ std::string ScheduleConversion(AEGP_LayerIDVal layerId, A_long compId)
     return command;
 }
 
+void EditGradientReference(PF_InData* in_data, PF_ParamDef* params[], PF_ParamIndex changed)
+{
+    if (!params || !params[Mode] || params[Mode]->u.pd.value != static_cast<int>(stroke::FillMode::PointGradient)) {
+        return;
+    }
+    const auto reference = ReadGradientReference(params);
+    if (changed == Mode && reference != stroke::projection::singular) {
+        return;
+    }
+    double aspect{};
+    const auto currentPose = stroke::ReadLayerProjection(in_data, aspect, stroke::ProjectionSpace::EditReference);
+    if (currentPose == stroke::projection::singular) {
+        return;
+    }
+    if (reference == stroke::projection::singular) {
+        // Keep the authoring pose fixed even when the whole layer is repositioned at the same time.
+        for (std::size_t i = 0; i < currentPose.size(); ++i) {
+            if (!params[GradientReferenceFirst + i] || !std::isfinite(currentPose[i]) ||
+                std::abs(currentPose[i]) > kReferenceLimit) {
+                return;
+            }
+        }
+        for (std::size_t i = 0; i < currentPose.size(); ++i) {
+            auto& parameter = *params[GradientReferenceFirst + i];
+            parameter.u.fs_d.value = currentPose[i];
+            parameter.uu.change_flags = PF_ChangeFlag_CHANGED_VALUE;
+        }
+        return;
+    }
+    if (currentPose == reference || !params[changed]) {
+        return;
+    }
+
+    // Convert a pick from the current view to the same reference space as the other endpoint.
+    const auto matrix = stroke::projection::Multiply(reference, stroke::projection::InvertProjection(currentPose));
+    const auto horizontal = ValidDownsample(in_data->downsample_x);
+    const auto vertical = ValidDownsample(in_data->downsample_y);
+    const double dsX = static_cast<double>(horizontal.num) / horizontal.den;
+    const double dsY = static_cast<double>(vertical.num) / vertical.den;
+    const ScopedSuite<PF_PointParamSuite1> points(in_data->pica_basicP, kPFPointParamSuite, kPFPointParamSuiteVersion1);
+    auto& parameter = *params[changed];
+    const auto point = ReadPoint(in_data, points, &parameter, {});
+    const auto x = point.x / dsX;
+    const auto y = point.y / dsY;
+    const auto depth = matrix[6] * x + matrix[7] * y + matrix[8];
+    if (!std::isfinite(depth) || depth == 0.0) {
+        return;
+    }
+    constexpr double fixedUnit = 65536.0;
+    const auto fixedX = std::round((matrix[0] * x + matrix[1] * y + matrix[2]) / depth * dsX * fixedUnit);
+    const auto fixedY = std::round((matrix[3] * x + matrix[4] * y + matrix[5]) / depth * dsY * fixedUnit);
+    if (!(fixedX >= PF_Fixed_MINVAL && fixedX <= PF_Fixed_MAXVAL &&
+          fixedY >= PF_Fixed_MINVAL && fixedY <= PF_Fixed_MAXVAL)) {
+        return;
+    }
+    parameter.u.td.x_value = static_cast<PF_Fixed>(fixedX);
+    parameter.u.td.y_value = static_cast<PF_Fixed>(fixedY);
+    parameter.uu.change_flags = PF_ChangeFlag_CHANGED_VALUE;
+}
+
 PF_Err UserChangedParam(PF_InData* in_data, PF_OutData* out_data, PF_ParamDef* params[],
                         const PF_UserChangedParamExtra* extra)
 {
+    if (extra && (extra->param_index == Mode || extra->param_index == GradientStartPoint ||
+                  extra->param_index == GradientEndPoint)) {
+        EditGradientReference(in_data, params, extra->param_index);
+    }
     if (extra && extra->param_index == Mode) {
         return UpdateFillUi(in_data, params);
     }

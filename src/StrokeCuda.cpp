@@ -159,14 +159,15 @@ cuda::Rect SeedBounds(const cuda::Rect& source, const cuda::Rect& output, int pa
 cuda::Settings DeviceSettings(const Settings& settings)
 {
     const auto color = [](const Color& c) { return cuda::Color{c.red, c.green, c.blue}; };
+    const auto gradient = ProjectGradientAxis(settings);
+    const auto& t = gradient.numerator;
+    const auto& w = gradient.denominator;
     return {
         static_cast<int>(settings.fillMode), settings.squareCorners, settings.sharpenSourceAlpha,
         settings.width, settings.feather, settings.alphaThreshold, settings.opacity, settings.pixelSizeX,
         settings.pixelSizeY, color(settings.solidColor), color(settings.gradientStart), color(settings.gradientEnd),
-        {settings.gradientStartPoint.x, settings.gradientStartPoint.y},
-        {settings.gradientEndPoint.x, settings.gradientEndPoint.y},
         settings.gradientStartOpacity, settings.gradientEndOpacity,
-        settings.gradientPixelSizeX, settings.gradientPixelSizeY,
+        {t[0], t[1], t[2]}, {w[0], w[1], w[2]},
     };
 }
 

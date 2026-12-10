@@ -503,6 +503,36 @@ void TestPointGradient()
     checkStroke(12, -4, 0.1f, 1.0f, 0.0f, "Coincident points did not keep the start stop");
 }
 
+void TestLayerSpacePointGradient()
+{
+    Image<float> source(0, 0, 1, 1);
+    Image<float> output(-2, -2, 16, 16);
+    source.At(0, 0) = {1.0f, 1.0f, 1.0f, 1.0f};
+    auto settings = OnePixelStroke();
+    settings.fillMode = stroke::FillMode::PointGradient;
+    settings.width = 16.0f;
+    settings.gradientStart = {1.0f, 0.0f, 0.0f};
+    settings.gradientEnd = {0.0f, 0.0f, 1.0f};
+    settings.gradientEndPoint = {10.0, 10.0};
+    settings.gradientStartOpacity = 0.25f;
+    settings.gradientEndOpacity = 0.75f;
+    settings.gradientPixelSizeX = 2.0;
+    settings.gradientTransform = {0.0, 0.5, 0.25, -2.0, 0.0, 9.0, 0.0, 0.25, 0.125};
+    stroke::RenderStroke(source.Input(), output.Output(), settings);
+
+    const auto checkStroke = [&](int x, int y, float fraction) {
+        const auto pixel = output.At(x, y);
+        Check(Near(pixel[0], 0.25f + fraction * 0.5f) && Near(pixel[1], 1.0f - fraction) &&
+              Near(pixel[2], 0.0f) && Near(pixel[3], fraction),
+              "Point gradient did not sample color and opacity in projected layer coordinates");
+    };
+    // Inverse-transform pixel centers into layer positions (2, 4), (2, 0), and (2, 2).
+    // With horizontal PAR 2, projection onto (10, 10) is (4x + y) / 50.
+    checkStroke(2, 3, 0.24f);
+    checkStroke(4, 3, 0.16f);
+    checkStroke(2, 7, 0.20f);
+}
+
 void TestPassThroughAndEmpty()
 {
     Image<std::uint8_t> source(-8, 3, 2, 1);
@@ -682,6 +712,7 @@ int main()
         TestSharpenedSourceAlpha();
         TestGradientAndSourceColor();
         TestPointGradient();
+        TestLayerSpacePointGradient();
         TestPassThroughAndEmpty();
         TestNearestSeeds();
         TestTiledRendering();

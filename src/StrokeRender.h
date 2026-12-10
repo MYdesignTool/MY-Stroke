@@ -2,6 +2,7 @@
 
 #include "StrokeTexture.h"
 
+#include <array>
 #include <cstddef>
 
 namespace stroke {
@@ -54,9 +55,10 @@ struct Settings {
     Color solidColor{1.0f, 1.0f, 1.0f};
     Color gradientStart{1.0f, 1.0f, 1.0f};
     Color gradientEnd{0.0f, 0.0f, 0.0f};
-    // Point controls and image origins share render coordinates. Samples are at pixel centers.
+    // Endpoints are in downsampled layer space. The transform maps render pixel centers into that space.
     Point gradientStartPoint{0.0, 0.0};
     Point gradientEndPoint{1.0, 0.0};
+    std::array<double, 9> gradientTransform{1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0};
     float gradientStartOpacity = 1.0f;
     float gradientEndOpacity = 1.0f;
     // Pixel aspect ratio and resolution, independent of visual stroke-width compensation.
@@ -64,6 +66,13 @@ struct Settings {
     double gradientPixelSizeY = 1.0;
     TextureMapping texture{};
 };
+
+struct GradientProjection {
+    std::array<double, 3> numerator;
+    std::array<double, 3> denominator;
+};
+
+GradientProjection ProjectGradientAxis(const Settings& settings);
 
 // Width and feather are in the same units as the size of one rendered pixel.
 // Pad an output request by this many rendered pixels on each side of the axis.

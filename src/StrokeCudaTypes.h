@@ -33,11 +33,6 @@ struct Color {
     float blue;
 };
 
-struct Point {
-    double x;
-    double y;
-};
-
 struct Settings {
     Index fillMode;
     Index squareCorners;
@@ -51,12 +46,10 @@ struct Settings {
     Color solidColor;
     Color gradientStart;
     Color gradientEnd;
-    Point gradientStartPoint;
-    Point gradientEndPoint;
     float gradientStartOpacity;
     float gradientEndOpacity;
-    double gradientPixelSizeX;
-    double gradientPixelSizeY;
+    double gradientNumerator[3];
+    double gradientDenominator[3];
 };
 
 // Passed by value as the sole NVIDIA Driver API argument to all three kernels.

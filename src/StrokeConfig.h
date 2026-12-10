@@ -11,9 +11,9 @@
 #define STROKE_RESERVED_INFO 8
 
 // Literals shared by the PiPL converter and After Effects' global setup.
-// PF_VERSION(1, 6, 1, PF_Stage_RELEASE, 1)
-#define STROKE_VERSION 0x000B0E01
-#define STROKE_VERSION_TEXT "1.6.1"
+// PF_VERSION(1, 6, 3, PF_Stage_RELEASE, 1)
+#define STROKE_VERSION 0x000B1E01
+#define STROKE_VERSION_TEXT "1.6.3"
 // Deep color, output buffer expansion, parameter UI refreshes, and the Options dialog.
 #define STROKE_OUT_FLAGS 0x06000220
 #ifndef STROKE_CUDA_ENABLED

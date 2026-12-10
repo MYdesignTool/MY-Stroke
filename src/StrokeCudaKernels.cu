@@ -234,18 +234,15 @@ __device__ float SharpenAlpha(const Work& work, Coordinate x, Coordinate y, doub
 
 __device__ double PointFraction(const Settings& settings, Coordinate x, Coordinate y)
 {
-    const auto scaleX = PixelSize(settings.gradientPixelSizeX);
-    const auto scaleY = PixelSize(settings.gradientPixelSizeY);
-    const auto axisX = (settings.gradientEndPoint.x - settings.gradientStartPoint.x) * scaleX;
-    const auto axisY = (settings.gradientEndPoint.y - settings.gradientStartPoint.y) * scaleY;
-    const auto lengthSquared = axisX * axisX + axisY * axisY;
-    if (!(lengthSquared > 0.0 && isfinite(lengthSquared))) {
+    const auto px = static_cast<double>(x) + 0.5;
+    const auto py = static_cast<double>(y) + 0.5;
+    const auto& w = settings.gradientDenominator;
+    const auto depth = w[0] * px + w[1] * py + w[2];
+    if (!(depth > 0.0)) {
         return 0.0;
     }
-    const auto projectionX = (axisX / lengthSquared) * scaleX;
-    const auto projectionY = (axisY / lengthSquared) * scaleY;
-    return Unit((static_cast<double>(x) + 0.5 - settings.gradientStartPoint.x) * projectionX +
-                (static_cast<double>(y) + 0.5 - settings.gradientStartPoint.y) * projectionY);
+    const auto& t = settings.gradientNumerator;
+    return Unit((t[0] * px + t[1] * py + t[2]) / depth);
 }
 
 __device__ float Mix(float first, float second, double fraction)

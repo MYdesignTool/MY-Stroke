@@ -287,23 +287,21 @@ Color Mix(const Color& first, const Color& second, double fraction)
 
 struct GradientAxis {
     explicit GradientAxis(const Settings& settings)
-        : start(settings.gradientStartPoint), startOpacity(Unit(settings.gradientStartOpacity)),
+        : projection(ProjectGradientAxis(settings)), startOpacity(Unit(settings.gradientStartOpacity)),
           endOpacity(Unit(settings.gradientEndOpacity))
-    {
-        const auto scaleX = PixelSize(settings.gradientPixelSizeX);
-        const auto scaleY = PixelSize(settings.gradientPixelSizeY);
-        const auto x = (settings.gradientEndPoint.x - start.x) * scaleX;
-        const auto y = (settings.gradientEndPoint.y - start.y) * scaleY;
-        const auto lengthSquared = x * x + y * y;
-        if (lengthSquared > 0.0 && std::isfinite(lengthSquared)) {
-            projection = {(x / lengthSquared) * scaleX, (y / lengthSquared) * scaleY};
-        }
-    }
+    {}
 
     double Fraction(Coordinate x, Coordinate y) const
     {
-        return Unit((static_cast<double>(x) + 0.5 - start.x) * projection.x
-                  + (static_cast<double>(y) + 0.5 - start.y) * projection.y);
+        const auto px = static_cast<double>(x) + 0.5;
+        const auto py = static_cast<double>(y) + 0.5;
+        const auto& w = projection.denominator;
+        const auto depth = w[0] * px + w[1] * py + w[2];
+        if (!(depth > 0.0)) {
+            return 0.0;
+        }
+        const auto& t = projection.numerator;
+        return Unit((t[0] * px + t[1] * py + t[2]) / depth);
     }
 
     double Opacity(double fraction) const
@@ -311,8 +309,7 @@ struct GradientAxis {
         return startOpacity * (1.0 - fraction) + endOpacity * fraction;
     }
 
-    Point start;
-    Point projection{0.0, 0.0};
+    GradientProjection projection;
     double startOpacity;
     double endOpacity;
 };
@@ -534,6 +531,29 @@ void RenderFormat(const ConstImageView& source, const ImageView& destination, co
 }
 
 }  // namespace
+
+GradientProjection ProjectGradientAxis(const Settings& settings)
+{
+    const auto& transform = settings.gradientTransform;
+    GradientProjection projection{{}, {transform[6], transform[7], transform[8]}};
+    const auto start = settings.gradientStartPoint;
+    const auto scaleX = PixelSize(settings.gradientPixelSizeX);
+    const auto scaleY = PixelSize(settings.gradientPixelSizeY);
+    const auto x = (settings.gradientEndPoint.x - start.x) * scaleX;
+    const auto y = (settings.gradientEndPoint.y - start.y) * scaleY;
+    const auto lengthSquared = x * x + y * y;
+    if (lengthSquared > 0.0 && std::isfinite(lengthSquared)) {
+        const auto axisX = (x / lengthSquared) * scaleX;
+        const auto axisY = (y / lengthSquared) * scaleY;
+        // First subtract the start in homogeneous layer space, then project onto the local axis.
+        for (std::size_t i = 0; i < projection.numerator.size(); ++i) {
+            const auto depth = projection.denominator[i];
+            projection.numerator[i] = (transform[i] - start.x * depth) * axisX
+                                    + (transform[i + 3] - start.y * depth) * axisY;
+        }
+    }
+    return projection;
+}
 
 int Padding(const Settings& settings, float pixelSize)
 {
