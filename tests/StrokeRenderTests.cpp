@@ -559,13 +559,35 @@ void TestGradientAndSourceColor()
     settings.gradientEnd = {0.0f, 0.0f, 1.0f};
     settings.gradientStartPoint = {-17.0, 99.0};
     settings.gradientEndPoint = {8.25, -12.0};
-    settings.gradientStartOpacity = 0.0f;
-    settings.gradientEndOpacity = 0.0f;
 
     settings.fillMode = stroke::FillMode::DistanceGradient;
     stroke::RenderStroke(source.Input(), output.Output(), settings);
     Check(output.At(3, 5) == Image<float>::Pixel{1.0f, 0.875f, 0.0f, 0.125f},
           "Distance gradient was nonlinear or used the point controls");
+
+    settings.feather = 2.0f;
+    stroke::RenderStroke(source.Input(), output.Output(), settings);
+    const auto featherAlpha = output.At(7, 5)[0];
+    Check(featherAlpha > 0.0f && featherAlpha < 1.0f, "Regression sample did not reach the distance feather");
+
+    settings.opacity = 0.5f;
+    settings.gradientStartOpacity = 0.25f;
+    settings.gradientEndOpacity = 0.75f;
+    stroke::RenderStroke(source.Input(), output.Output(), settings);
+    Check(output.At(3, 5) == Image<float>::Pixel{0.15625f, 0.875f, 0.0f, 0.125f} &&
+          output.At(4, 5) == Image<float>::Pixel{0.21875f, 0.625f, 0.0f, 0.375f},
+          "Distance stops did not use the color fraction and overall stroke opacity");
+    Check(Near(output.At(7, 5)[0], featherAlpha * 0.375f),
+          "Distance opacity did not hold the end stop throughout the feather");
+
+    settings.opacity = 1.0f;
+    settings.feather = 0.0f;
+    settings.gradientStartOpacity = 0.0f;
+    settings.gradientEndOpacity = 0.0f;
+    stroke::RenderStroke(source.Input(), output.Output(), settings);
+    Check(output.At(2, 5) == source.At(2, 5) && output.At(3, 5) == Image<float>::Pixel{},
+          "Zero distance stops did not preserve the source and suppress the stroke");
+
     settings.fillMode = stroke::FillMode::SourceColor;
     stroke::RenderStroke(source.Input(), output.Output(), settings);
     Check(output.At(3, 5) == Image<float>::Pixel{1.0f, 1.5f, -0.375f, 0.0f}, "Straight HDR source color was altered");

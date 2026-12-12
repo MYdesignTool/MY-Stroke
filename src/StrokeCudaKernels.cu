@@ -330,6 +330,7 @@ __device__ Pixel CompositeStroke(const Work& work, Pixel pixel, Coordinate x, Co
     const auto scaleX = PixelSize(settings.pixelSizeX);
     const auto scaleY = PixelSize(settings.pixelSizeY);
     const auto feather = Positive(settings.feather);
+    const auto distanceGradient = settings.fillMode == 2;
     double coverage = 0.0;
     double distance = width;
     if (!TraceCorners || hasSeed) {
@@ -339,7 +340,7 @@ __device__ Pixel CompositeStroke(const Work& work, Pixel pixel, Coordinate x, Co
             [&](int offsetX, int offsetY) {
                 return SourceAlpha(work.source, seedX + offsetX, seedY + offsetY);
             });
-        if (coverage > 0.0 && settings.fillMode == 2) {
+        if (coverage > 0.0 && distanceGradient) {
             const auto dx = fabs(static_cast<double>(x - seedX)) * scaleX;
             const auto dy = fabs(static_cast<double>(y - seedY)) * scaleY;
             distance = EdgeDistance<Profile>(Max(0.0, dx - scaleX * 0.5),
@@ -361,10 +362,11 @@ __device__ Pixel CompositeStroke(const Work& work, Pixel pixel, Coordinate x, Co
         return pixel;
     }
 
-    auto fraction = 0.0;
+    const auto pointGradient = settings.fillMode == 3;
+    const auto fraction = distanceGradient ? Unit(distance / width)
+        : pointGradient ? PointFraction(settings, x, y) : 0.0;
     auto fillOpacity = 1.0;
-    if (settings.fillMode == 3) {
-        fraction = PointFraction(settings, x, y);
+    if (distanceGradient || pointGradient) {
         fillOpacity = Unit(settings.gradientStartOpacity) * (1.0 - fraction) +
                       Unit(settings.gradientEndOpacity) * fraction;
     }
@@ -392,9 +394,6 @@ __device__ Pixel CompositeStroke(const Work& work, Pixel pixel, Coordinate x, Co
         return pixel;
     }
 
-    if (settings.fillMode == 2) {
-        fraction = Unit(distance / width);
-    }
     const auto color = textured ? Color{textureSample.red, textureSample.green, textureSample.blue}
                                 : FillColor(work, seedX, seedY, fraction);
     return {CompositeChannel(pixel.blue, color.blue, alpha, strokeAlpha, outputAlpha),

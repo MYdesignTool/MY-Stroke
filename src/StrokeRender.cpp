@@ -388,6 +388,7 @@ void CompositeStroke(const Settings& settings, const ConstImageView& source,
         return;
     }
 
+    const auto distanceGradient = settings.fillMode == FillMode::DistanceGradient;
     Coordinate sampleX{};
     Coordinate sampleY{};
     double coverage = 0.0;
@@ -400,7 +401,7 @@ void CompositeStroke(const Settings& settings, const ConstImageView& source,
             width, feather, threshold, roundness, [&](int dx, int dy) {
                 return SourceAlpha<Channel>(source, sourceBounds, sampleX + dx, sampleY + dy);
             });
-        if (coverage > 0.0 && settings.fillMode == FillMode::DistanceGradient) {
+        if (coverage > 0.0 && distanceGradient) {
             const auto vertical = std::abs(static_cast<double>(y - sampleY)) * scaleY;
             distance = EdgeDistance<Profile>(std::max(0.0, seed->horizontal - scaleX * 0.5),
                                              std::max(0.0, vertical - scaleY * 0.5), roundness);
@@ -418,8 +419,9 @@ void CompositeStroke(const Settings& settings, const ConstImageView& source,
         return;
     }
     const auto pointGradient = settings.fillMode == FillMode::PointGradient;
-    auto fraction = pointGradient ? gradient.Fraction(x, y) : 0.0;
-    auto fillOpacity = pointGradient ? gradient.Opacity(fraction) : 1.0;
+    const auto fraction = distanceGradient ? Unit(distance / width)
+        : pointGradient ? gradient.Fraction(x, y) : 0.0;
+    auto fillOpacity = distanceGradient || pointGradient ? gradient.Opacity(fraction) : 1.0;
     const bool textured = settings.fillMode == FillMode::Texture;
     TextureSample textureSample{};
     if (textured) {
@@ -446,9 +448,6 @@ void CompositeStroke(const Settings& settings, const ConstImageView& source,
         return;
     }
 
-    if (settings.fillMode == FillMode::DistanceGradient) {
-        fraction = Unit(distance / width);
-    }
     const auto color = textured ? Color{textureSample.red, textureSample.green, textureSample.blue}
                                 : FillColor<Channel>(settings, source, sampleX, sampleY, fraction);
     const auto composite = [&](Channel channel, float value) {

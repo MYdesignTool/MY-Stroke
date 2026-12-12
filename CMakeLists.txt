@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.21)
 
-project(MYStroke VERSION 1.7.3 LANGUAGES CXX)
+project(MYStroke VERSION 1.7.4 LANGUAGES CXX)
 
 option(CONTOUR_BUILD_PLUGIN "Build the After Effects plug-in" ON)
 option(MY_STROKE_ENABLE_CUDA "Compile and embed the NVIDIA CUDA kernels" OFF)

@@ -179,7 +179,7 @@ const UiLabels& Labels()
     return labels;
 }
 
-static_assert(STROKE_VERSION == PF_VERSION(1, 7, 3, PF_Stage_RELEASE, 1));
+static_assert(STROKE_VERSION == PF_VERSION(1, 7, 4, PF_Stage_RELEASE, 1));
 static_assert(STROKE_OUT_FLAGS == (PF_OutFlag_DEEP_COLOR_AWARE | PF_OutFlag_I_EXPAND_BUFFER |
                                    PF_OutFlag_SEND_UPDATE_PARAMS_UI | PF_OutFlag_I_DO_DIALOG));
 static_assert(STROKE_OUT_FLAGS2 ==
@@ -265,7 +265,7 @@ PF_Err ParamsSetup(PF_InData* in_data, PF_OutData* out_data)
     def.flags = fillFlags;
     PF_ADD_POINT(text.textureOffset.Get(), 0, 0, FALSE, TextureOffsetId);
     def = {};
-    def.flags = fillFlags;
+    def.flags = fillFlags | PF_ParamFlag_START_COLLAPSED;
     PF_ADD_ANGLE(text.textureRotation.Get(), 0, TextureRotationId);
     PF_ADD_FLOAT_SLIDERX(text.textureScale.Get(), 1, 2000, 10, 400, 100,
                          PF_Precision_TENTHS, PF_ValueDisplayFlag_PERCENT, fillFlags, TextureScaleId);
@@ -456,14 +456,14 @@ void ReadAppearance(PF_InData* in_data, PF_ParamDef* const params[], stroke::Set
     } else {
         settings.gradientStart = ReadColor(in_data, colors, params[GradientStart]);
         settings.gradientEnd = ReadColor(in_data, colors, params[GradientEnd]);
+        settings.gradientStartOpacity = static_cast<float>(params[GradientStartOpacity]->u.fs_d.value) / 100.0f;
+        settings.gradientEndOpacity = static_cast<float>(params[GradientEndOpacity]->u.fs_d.value) / 100.0f;
     }
     if (settings.fillMode == stroke::FillMode::PointGradient) {
         ScopedSuite<PF_PointParamSuite1> points(in_data->pica_basicP, kPFPointParamSuite,
                                                kPFPointParamSuiteVersion1);
         settings.gradientStartPoint = ReadPoint(in_data, points, params[GradientStartPoint], pointOffset);
         settings.gradientEndPoint = ReadPoint(in_data, points, params[GradientEndPoint], pointOffset);
-        settings.gradientStartOpacity = static_cast<float>(params[GradientStartOpacity]->u.fs_d.value) / 100.0f;
-        settings.gradientEndOpacity = static_cast<float>(params[GradientEndOpacity]->u.fs_d.value) / 100.0f;
         const auto horizontal = ValidDownsample(in_data->downsample_x);
         const auto vertical = ValidDownsample(in_data->downsample_y);
         const double downsampleX = static_cast<double>(horizontal.num) / horizontal.den;
@@ -867,8 +867,8 @@ PF_Err UpdateFillUi(PF_InData* in_data, PF_ParamDef* params[])
     } fillControls[] = {
         {SolidColor, mode == stroke::FillMode::Solid},
         {GradientGroup, useGradient},
-        {GradientStartPoint, usePoints}, {GradientStart, useGradient}, {GradientStartOpacity, usePoints},
-        {GradientEndPoint, usePoints}, {GradientEnd, useGradient}, {GradientEndOpacity, usePoints},
+        {GradientStartPoint, usePoints}, {GradientStart, useGradient}, {GradientStartOpacity, useGradient},
+        {GradientEndPoint, usePoints}, {GradientEnd, useGradient}, {GradientEndOpacity, useGradient},
         {TextureGroup, useTexture},
     };
 
