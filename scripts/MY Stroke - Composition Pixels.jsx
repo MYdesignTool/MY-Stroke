@@ -4,8 +4,11 @@
     var effectGroup = 'ADBE Effect Parade';
     var compositingGroup = 'ADBE Effect Built In Params';
     var effectOpacity = 'ADBE Effect Mask Opacity';
-    var controlIds = ['0001', '0002', '0003', '0004', '0005', '0006', '0008', '0009', '0011', '0012'];
+    var controlIds = ['0001', '0002', '0003', '0004', '0005', '0006', '0008', '0009', '0012'];
     var solidColorControlIndex = 2;
+    var squareCornersId = strokeMatch + '-0011';
+    var cornerRoundingId = strokeMatch + '-0035';
+    var legacyCornersId = strokeMatch + '-0036';
     var sharpenId = strokeMatch + '-0013';
     var gradientIds = ['0015', '0016', '0017', '0018'];
     var textureLayerId = strokeMatch + '-0019';
@@ -159,6 +162,22 @@
         }
     }
 
+    function roundingFromSquareCorners(squareCorners) {
+        var rounding = { keys: [] };
+        if (squareCorners.keys.length === 0) {
+            rounding.value = squareCorners.value ? 0 : 100;
+            return rounding;
+        }
+        for (var i = 0; i < squareCorners.keys.length; ++i) {
+            var key = squareCorners.keys[i];
+            rounding.keys.push({
+                time: key.time, value: key.value ? 0 : 100,
+                inType: key.inType, outType: key.outType, label: key.label
+            });
+        }
+        return rounding;
+    }
+
     function hasPointGradient(mode) {
         if (mode.value === 3) { return true; }
         for (var i = 0; i < mode.keys.length; ++i) {
@@ -276,6 +295,13 @@
             for (var j = 0; j < controlIds.length; ++j) {
                 result.controls.push(readControl(effect.property(strokeMatch + '-' + controlIds[j])));
             }
+            var squareCorners = effect.property(squareCornersId);
+            if (squareCorners) { result.squareCorners = readControl(squareCorners); }
+            var cornerRounding = effect.property(cornerRoundingId);
+            var legacyCorners = effect.property(legacyCornersId);
+            if (cornerRounding && !(legacyCorners && legacyCorners.value)) {
+                result.cornerRounding = readControl(cornerRounding);
+            }
             var sharpen = effect.property(sharpenId);
             if (sharpen) { result.sharpen = readControl(sharpen); }
             for (var g = 0; g < gradientIds.length; ++g) {
@@ -348,6 +374,15 @@
         for (var i = 1; i < controlIds.length; ++i) {
             if (i === solidColorControlIndex) { continue; }
             writeControl(stroke.property(strokeMatch + '-' + controlIds[i]), existing.controls[i]);
+        }
+        var cornerRounding = stroke.property(cornerRoundingId);
+        if (cornerRounding) {
+            var rounding = existing.cornerRounding ||
+                (existing.squareCorners ? roundingFromSquareCorners(existing.squareCorners) : null);
+            if (rounding) { writeControl(cornerRounding, rounding); }
+        } else if (existing.squareCorners) {
+            var squareCorners = stroke.property(squareCornersId);
+            if (squareCorners) { writeControl(squareCorners, existing.squareCorners); }
         }
         for (var g = 0; g < gradientIds.length; ++g) {
             if (existing.gradient[g]) {

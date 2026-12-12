@@ -1,4 +1,5 @@
 #include "StrokeRender.h"
+#include "StrokeCoverage.h"
 
 #include <algorithm>
 #include <array>
@@ -296,23 +297,31 @@ void TestCornersFeatherAndPixelSize()
     Image<float> source(0, 0, 1, 1);
     Image<float> round(-3, -3, 7, 7);
     Image<float> square(-3, -3, 7, 7);
+    Image<float> middle(-3, -3, 7, 7);
     source.At(0, 0) = {1.0f, 0.0f, 0.0f, 0.0f};
 
     auto settings = OnePixelStroke();
     stroke::RenderStroke(source.Input(), round.Output(), settings);
-    settings.squareCorners = true;
+    settings.cornerRoundness = 0.0f;
     stroke::RenderStroke(source.Input(), square.Output(), settings);
     Check(Near(round.At(1, 1)[0], 0.7853981634f), "Rounded corner did not cover a quarter circle");
     Check(Near(square.At(1, 1)[0], 1.0f), "Square corner has different coverage from its edges");
     Check(round.At(2, 1)[0] == 0.0f && round.At(1, 2)[0] == 0.0f,
           "Rounded corner leaked a halo beyond the geometric radius");
+    settings.cornerRoundness = 0.5f;
+    stroke::RenderStroke(source.Input(), middle.Output(), settings);
+    Check(Near(middle.At(1, 1)[0], 0.75f + 0.25f * 0.7853981634f),
+          "Half-rounded corner did not cover its flat strips and circular arc");
+    Check(middle.At(1, 0) == round.At(1, 0) && middle.At(0, 1) == square.At(0, 1),
+          "Changing roundness changed the straight-edge width");
 
+    settings.cornerRoundness = 0.0f;
     settings.width = 0.5f;
     stroke::RenderStroke(source.Input(), square.Output(), settings);
     Check(Near(square.At(1, 1)[0], 0.25f), "Subpixel square corner had the wrong area");
 
     settings.width = 1.0f;
-    settings.squareCorners = false;
+    settings.cornerRoundness = 1.0f;
     settings.feather = 2.0f;
     stroke::RenderStroke(source.Input(), round.Output(), settings);
     Check(Near(round.At(3, 0)[0], 0.1875f), "Feather did not integrate over the final edge pixel");
@@ -322,6 +331,123 @@ void TestCornersFeatherAndPixelSize()
     stroke::RenderStroke(source.Input(), round.Output(), settings);
     Check(Near(round.At(1, 0)[0], 0.5f), "Horizontal scale was ignored");
     Check(Near(round.At(0, 1)[0], 1.0f), "Vertical scale was incorrect");
+}
+
+void TestObliqueMiter()
+{
+    Image<float> source(-36, -36, 73, 73);
+    Image<float> output(-72, -72, 145, 145);
+    for (int y = -32; y <= 32; ++y) {
+        for (int x = -32; x <= 32; ++x) {
+            const auto alpha = std::clamp((33.0f - std::abs(x) - std::abs(y)) * 0.5f, 0.0f, 1.0f);
+            source.At(x, y) = {alpha, 1.0f, 0.0f, 0.0f};
+        }
+    }
+    auto settings = OnePixelStroke();
+    settings.contourCorners = true;
+    settings.width = 20.0f;
+    settings.opacity = 0.5f;
+    settings.cornerRoundness = 0.0f;
+    stroke::RenderStroke(source.Input(), output.Output(), settings);
+    Check(Near(output.At(0, -58)[0], 0.5f) && output.At(0, -64)[0] == 0.0f,
+          "Oblique sides did not meet at a bounded, sharp miter");
+    Check(Near(output.At(29, -29)[0], 0.5f) && output.At(33, -33)[0] == 0.0f,
+          "The miter changed diagonal stroke width or accumulated opacity");
+    settings.cornerRoundness = 0.5f;
+    stroke::RenderStroke(source.Input(), output.Output(), settings);
+    Check(Near(output.At(0, -54)[0], 0.5f) && output.At(0, -58)[0] == 0.0f,
+          "A half-round join did not shorten the tip with a tangent arc");
+    settings.cornerRoundness = 1.0f;
+    stroke::RenderStroke(source.Input(), output.Output(), settings);
+    Check(output.At(0, -54)[0] == 0.0f, "A fully round join retained a miter tip");
+}
+
+void TestAcuteMiter()
+{
+    constexpr double degrees = 3.14159265358979323846 / 180.0;
+    constexpr double direction = 25.0 * degrees;
+    const auto axisX = std::cos(direction);
+    const auto axisY = std::sin(direction);
+    constexpr double width = 31.0;
+    constexpr double maximumReach = 1280.0;
+    constexpr int sourceWidth = 1000;
+    constexpr int alphaSamples = 32;
+
+    for (const auto angle : {3.25, 1.5}) {
+        const auto halfAngle = angle * 0.5 * degrees;
+        const auto lowerSlope = std::tan(direction - halfAngle);
+        const auto upperSlope = std::tan(direction + halfAngle);
+        const auto miterReach = width / std::sin(halfAngle);
+        const auto reach = std::min(miterReach, maximumReach);
+        // A different phase leaves a different pattern of partially covered pixels at the acute vertex.
+        const auto phase = angle < 2.0 ? 0.25 : 0.0;
+        const auto tipX = 0.5 + phase;
+        const auto tipY = phase;
+        Image<float> source(0, -1, sourceWidth, 570);
+        Image<float> output(-1200, -575, 1204, 579);
+        for (int x = 0; x < sourceWidth; ++x) {
+            const auto firstRow = static_cast<int>(std::floor(tipY + lowerSlope * (x - tipX)));
+            const auto lastRow = static_cast<int>(std::ceil(tipY + upperSlope * (x + 1.0 - tipX)));
+            for (int y = firstRow; y < lastRow; ++y) {
+                double alpha = 0.0;
+                for (int sample = 0; sample < alphaSamples; ++sample) {
+                    const auto dx = x + (sample + 0.5) / alphaSamples - tipX;
+                    if (dx > 0.0) {
+                        const auto lo = std::max(static_cast<double>(y), tipY + lowerSlope * dx);
+                        const auto hi = std::min(y + 1.0, tipY + upperSlope * dx);
+                        alpha += std::max(0.0, hi - lo);
+                    }
+                }
+                source.At(x, y) = {static_cast<float>(alpha / alphaSamples), 1.0f, 0.0f, 0.0f};
+            }
+        }
+
+        const auto sample = [&](double distance, double side) {
+            const auto x = static_cast<int>(std::floor(tipX - axisX * distance - axisY * side));
+            const auto y = static_cast<int>(std::floor(tipY - axisY * distance + axisX * side));
+            return output.At(x, y)[0];
+        };
+        const auto checkTangents = [&](double distance) {
+            const auto halfWidth = (width - distance * std::sin(halfAngle)) / std::cos(halfAngle);
+            for (const auto sign : {-1.0, 1.0}) {
+                Check(sample(distance, sign * (halfWidth - 3.0)) > 0.9f &&
+                      sample(distance, sign * (halfWidth + 3.0)) < 0.01f,
+                      "An acute miter bent away from a parallel offset of the source edge");
+            }
+        };
+
+        auto settings = OnePixelStroke();
+        settings.width = static_cast<float>(width);
+        settings.contourCorners = true;
+        settings.cornerRoundness = 0.0f;
+        stroke::RenderStroke(source.Input(), output.Output(), settings);
+        Check(sample(reach - 60.0, 0.0) > 0.9f && sample(reach + 15.0, 0.0) < 0.01f,
+              "An acute miter did not reach its inside point or exceeded its expected tip");
+        checkTangents(reach * 0.3);
+        checkTangents(reach * 0.8);
+        const auto padding = stroke::Padding(settings, 1.0f);
+        Check(padding >= reach && padding <= maximumReach + 52.0,
+              "Acute miter padding did not cover its bounded reach");
+        const auto tipColumn = static_cast<int>(std::floor(tipX - axisX * reach));
+        const auto tipRow = static_cast<int>(std::floor(tipY - axisY * reach));
+        Image<float> cropped(tipColumn - 16, tipRow - 16, 33, 33, 2);
+        stroke::RenderStroke(source.Input(), cropped.Output(), settings);
+        for (int y = cropped.y; y < cropped.y + cropped.height; ++y) {
+            for (int x = cropped.x; x < cropped.x + cropped.width; ++x) {
+                Check(cropped.At(x, y) == output.At(x, y), "An acute miter changed when its tip rendered in a crop");
+            }
+        }
+
+        settings.cornerRoundness = 0.5f;
+        stroke::RenderStroke(source.Input(), output.Output(), settings);
+        Check(sample(reach * 0.42, 0.0) > 0.9f && sample(reach * 0.6, 0.0) < 0.01f,
+              "Rounding did not shorten an acute miter");
+        checkTangents(reach * 0.34);
+
+        settings.cornerRoundness = 1.0f;
+        stroke::RenderStroke(source.Input(), output.Output(), settings);
+        Check(sample(65.0, 0.0) < 0.01f, "A fully round acute vertex retained an extended tip");
+    }
 }
 
 void TestNativeAndMagnifiedCoverage()
@@ -572,8 +698,9 @@ void TestNearestSeeds()
     settings.width = 100.0f;
     settings.fillMode = stroke::FillMode::SourceColor;
     settings.opacity = 0.65f;
-    for (const bool square : {false, true}) {
-        settings.squareCorners = square;
+    using stroke::coverage::CornerProfile;
+    for (const float roundness : {0.0f, 0.17f, 0.5f, 0.93f, 1.0f}) {
+        settings.cornerRoundness = roundness;
         for (int attempt = 0; attempt < 30; ++attempt) {
             settings.pixelSizeX = 0.3f + static_cast<float>(attempt % 7) * 0.4f;
             settings.pixelSizeY = 0.5f + static_cast<float>(attempt % 5) * 0.5f;
@@ -599,7 +726,9 @@ void TestNearestSeeds()
                             }
                             const auto dx = std::abs(x - sx) * static_cast<double>(settings.pixelSizeX);
                             const auto dy = std::abs(y - sy) * static_cast<double>(settings.pixelSizeY);
-                            const auto cost = square ? std::max(dx, dy) : dx * dx + dy * dy;
+                            const auto cost = roundness == 0.0f ? std::max(dx, dy)
+                                : roundness == 1.0f ? dx * dx + dy * dy
+                                : stroke::coverage::EdgeDistance<CornerProfile::RoundedSquare>(dx, dy, roundness);
                             if (cost < bestCost || (cost == bestCost && sy == bestRow && dx < bestHorizontal)) {
                                 bestCost = cost;
                                 bestHorizontal = dx;
@@ -643,12 +772,14 @@ void TestTiledRendering()
     settings.gradientPixelSizeY = 2.0;
     const auto padX = stroke::Padding(settings, settings.pixelSizeX);
     const auto padY = stroke::Padding(settings, settings.pixelSizeY);
-    for (const auto& [mode, square] : {std::pair{stroke::FillMode::SourceColor, false},
-                                     std::pair{stroke::FillMode::SourceColor, true},
-                                     std::pair{stroke::FillMode::PointGradient, false},
-                                     std::pair{stroke::FillMode::PointGradient, true}}) {
+    for (const auto& [mode, roundness] : {std::pair{stroke::FillMode::SourceColor, 0.0f},
+                                         std::pair{stroke::FillMode::SourceColor, 0.53f},
+                                         std::pair{stroke::FillMode::SourceColor, 1.0f},
+                                         std::pair{stroke::FillMode::PointGradient, 0.0f},
+                                         std::pair{stroke::FillMode::PointGradient, 0.53f},
+                                         std::pair{stroke::FillMode::PointGradient, 1.0f}}) {
         settings.fillMode = mode;
-        settings.squareCorners = square;
+        settings.cornerRoundness = roundness;
         stroke::RenderStroke(source.Input(), full.Output(), settings);
         for (int y = tiled.y; y < tiled.y + tiled.height; y += 4) {
             for (int x = tiled.x; x < tiled.x + tiled.width; x += 3) {
@@ -708,6 +839,8 @@ int main()
         TestTextureTileModes();
         TestStraightAlphaOnPartialPixels();
         TestCornersFeatherAndPixelSize();
+        TestObliqueMiter();
+        TestAcuteMiter();
         TestNativeAndMagnifiedCoverage();
         TestSharpenedSourceAlpha();
         TestGradientAndSourceColor();

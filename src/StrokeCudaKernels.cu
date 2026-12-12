@@ -1,5 +1,6 @@
 #include "StrokeCudaTypes.h"
 #include "StrokeCoverage.h"
+#include "StrokeJoinCoverage.h"
 
 namespace {
 
@@ -9,8 +10,10 @@ using stroke::cuda::Image;
 using stroke::cuda::Index;
 using stroke::cuda::Settings;
 using stroke::cuda::Work;
+using stroke::cuda::joinTileSize;
 using Coordinate = long long;
 using stroke::coverage::Clamp;
+using stroke::coverage::CornerProfile;
 using stroke::coverage::EdgeDistance;
 using stroke::coverage::Max;
 using stroke::coverage::Min;
@@ -79,57 +82,62 @@ struct Candidate {
     double horizontal;
 };
 
-template<bool Square>
-__device__ double SeedCost(const Candidate& seed, Coordinate y, double scaleY)
+template<CornerProfile Profile>
+__device__ double SeedCost(const Candidate& seed, Coordinate y, double scaleY, double roundness)
 {
     const auto vertical = fabs(static_cast<double>(y - seed.y)) * scaleY;
-    if constexpr (Square) {
+    if constexpr (Profile == CornerProfile::Square) {
         return Max(seed.horizontal, vertical);
-    } else {
+    } else if constexpr (Profile == CornerProfile::Round) {
         return seed.horizontal * seed.horizontal + vertical * vertical;
+    } else {
+        return EdgeDistance<Profile>(seed.horizontal, vertical, roundness);
     }
 }
 
-template<bool Square>
-__device__ bool Better(const Candidate& earlier, const Candidate& later, Coordinate y, double scaleY)
+template<CornerProfile Profile>
+__device__ bool Better(const Candidate& earlier, const Candidate& later, Coordinate y, double scaleY, double roundness)
 {
-    return SeedCost<Square>(later, y, scaleY) < SeedCost<Square>(earlier, y, scaleY);
+    return SeedCost<Profile>(later, y, scaleY, roundness) < SeedCost<Profile>(earlier, y, scaleY, roundness);
 }
 
-template<bool Square>
-__device__ Coordinate FirstBetter(const Candidate& earlier, const Candidate& later, double scaleY,
+template<CornerProfile Profile>
+__device__ Coordinate FirstBetter(const Candidate& earlier, const Candidate& later, double scaleY, double roundness,
                                   Coordinate first, Coordinate end)
 {
-    if ((!Square || earlier.horizontal == 0.0) && earlier.horizontal == later.horizontal) {
+    if ((Profile == CornerProfile::Round || earlier.horizontal == 0.0) &&
+        earlier.horizontal == later.horizontal) {
         const auto midpoint = earlier.y + (later.y - earlier.y) / 2;
         return Clamp(midpoint + 1, first, end);
     }
 
     double crossing = static_cast<double>(earlier.y + later.y) * 0.5;
-    if constexpr (Square) {
+    if constexpr (Profile == CornerProfile::Square) {
         if (earlier.horizontal > later.horizontal) {
             crossing = Min(crossing, static_cast<double>(later.y) - earlier.horizontal / scaleY);
         } else {
             crossing = Max(crossing, static_cast<double>(earlier.y) + later.horizontal / scaleY);
         }
-    } else {
+    } else if constexpr (Profile == CornerProfile::Round) {
         const auto difference = (later.horizontal - earlier.horizontal) *
                                 (later.horizontal + earlier.horizontal);
         crossing += difference / (2.0 * static_cast<double>(later.y - earlier.y) * scaleY * scaleY);
+    } else if (earlier.horizontal == later.horizontal) {
+        crossing = Max(crossing, static_cast<double>(earlier.y) + (1.0 - roundness) * earlier.horizontal / scaleY);
     }
 
     // Check the crossing on integer rows so equality stays with the earlier seed.
     const auto candidate = static_cast<Coordinate>(Clamp(floor(crossing) + 1.0,
         static_cast<double>(first), static_cast<double>(end)));
-    if ((candidate == first || !Better<Square>(earlier, later, candidate - 1, scaleY)) &&
-        (candidate == end || Better<Square>(earlier, later, candidate, scaleY))) {
+    if ((candidate == first || !Better<Profile>(earlier, later, candidate - 1, scaleY, roundness)) &&
+        (candidate == end || Better<Profile>(earlier, later, candidate, scaleY, roundness))) {
         return candidate;
     }
     auto low = first;
     auto high = end;
     while (low < high) {
         const auto middle = low + (high - low) / 2;
-        if (Better<Square>(earlier, later, middle, scaleY)) {
+        if (Better<Profile>(earlier, later, middle, scaleY, roundness)) {
             high = middle;
         } else {
             low = middle + 1;
@@ -145,8 +153,8 @@ __device__ Candidate ReadCandidate(const Work& work, Coordinate x, Index row, In
     return {static_cast<Coordinate>(work.seeds.top) + row, dx};
 }
 
-template<bool Square>
-__device__ void FindColumnSeeds(const Work& work, Index column, Index columns)
+template<CornerProfile Profile>
+__device__ void FindColumnSeeds(const Work& work, Index column, Index columns, double roundness)
 {
     const auto x = static_cast<Coordinate>(work.output.left) + column;
     const auto top = static_cast<Coordinate>(work.output.top);
@@ -181,7 +189,7 @@ __device__ void FindColumnSeeds(const Work& work, Index column, Index columns)
             const auto earlierRow = envelopeRows[last];
             const auto earlierColumn = nearest[Offset(earlierRow, column, columns)];
             const auto earlier = ReadCandidate(work, x, earlierRow, earlierColumn, scaleX);
-            start = FirstBetter<Square>(earlier, later, scaleY, top, bottom);
+            start = FirstBetter<Profile>(earlier, later, scaleY, roundness, top, bottom);
             if (start > starts[last]) {
                 break;
             }
@@ -275,22 +283,80 @@ __device__ float CompositeChannel(float original, float fill, double alpha, doub
     return static_cast<float>((originalContribution + fill * strokeAlpha) / outputAlpha);
 }
 
-template<bool Square>
+struct CornerPixel {
+    float alpha{};
+    float distance{};
+    Coordinate sourceX{};
+    Coordinate sourceY{};
+};
+
+__device__ CornerPixel JoinAt(const Work& work, Coordinate x, Coordinate y,
+                              double scaleX, double scaleY, double width, double feather)
+{
+    CornerPixel winner{};
+    if (work.joinPatches == 0) {
+        return winner;
+    }
+    const auto tileX = (x - work.destination.originX) / joinTileSize;
+    const auto tileY = (y - work.destination.originY) / joinTileSize;
+    const auto tile = tileY * work.joinTilesX + tileX;
+    const auto* offsets = reinterpret_cast<const Index*>(work.joinTileOffsets);
+    const auto* indices = reinterpret_cast<const Index*>(work.joinTileIndices);
+    const auto* patches = reinterpret_cast<const stroke::miter::JoinCoverage*>(work.joinPatches);
+    const auto sampleX = (static_cast<double>(x) + 0.5) * scaleX;
+    const auto sampleY = (static_cast<double>(y) + 0.5) * scaleY;
+    for (auto i = offsets[tile]; i < offsets[tile + 1]; ++i) {
+        const auto& patch = patches[indices[i]];
+        if (x < patch.left || x >= patch.right || y < patch.top || y >= patch.bottom) {
+            continue;
+        }
+        const auto distance = patch.Distance(sampleX, sampleY);
+        const auto alpha = static_cast<float>(patch.PixelCoverage(sampleX, sampleY, scaleX, scaleY,
+                                                                   width, feather, distance));
+        if (alpha > 0.0f && (alpha > winner.alpha || (alpha == winner.alpha && distance < winner.distance))) {
+            winner = {alpha, static_cast<float>(distance), patch.sourceX, patch.sourceY};
+        }
+    }
+    return winner;
+}
+
+template<CornerProfile Profile, bool TraceCorners = false>
 __device__ Pixel CompositeStroke(const Work& work, Pixel pixel, Coordinate x, Coordinate y,
-                                 Coordinate seedX, Coordinate seedY, double width, double opacity)
+                                 Coordinate seedX, Coordinate seedY, double width, double opacity, double roundness,
+                                 bool hasSeed = true)
 {
     const auto alpha = Unit(pixel.alpha);
     const auto& settings = work.settings;
     const auto scaleX = PixelSize(settings.pixelSizeX);
     const auto scaleY = PixelSize(settings.pixelSizeY);
-    const auto dx = fabs(static_cast<double>(x - seedX)) * scaleX;
-    const auto dy = fabs(static_cast<double>(y - seedY)) * scaleY;
-    const auto coverage = stroke::coverage::ContouredStrokeCoverage<Square>(
-        static_cast<double>(x - seedX), static_cast<double>(y - seedY), scaleX, scaleY,
-        width, Positive(settings.feather), Unit(settings.alphaThreshold / 255.0),
-        [&](int offsetX, int offsetY) {
-            return SourceAlpha(work.source, seedX + offsetX, seedY + offsetY);
-        });
+    const auto feather = Positive(settings.feather);
+    double coverage = 0.0;
+    double distance = width;
+    if (!TraceCorners || hasSeed) {
+        coverage = stroke::coverage::ContouredStrokeCoverage<Profile>(
+            static_cast<double>(x - seedX), static_cast<double>(y - seedY), scaleX, scaleY,
+            width, feather, Unit(settings.alphaThreshold / 255.0), roundness,
+            [&](int offsetX, int offsetY) {
+                return SourceAlpha(work.source, seedX + offsetX, seedY + offsetY);
+            });
+        if (coverage > 0.0 && settings.fillMode == 2) {
+            const auto dx = fabs(static_cast<double>(x - seedX)) * scaleX;
+            const auto dy = fabs(static_cast<double>(y - seedY)) * scaleY;
+            distance = EdgeDistance<Profile>(Max(0.0, dx - scaleX * 0.5),
+                                             Max(0.0, dy - scaleY * 0.5), roundness);
+        }
+    }
+    if constexpr (TraceCorners) {
+        const auto join = JoinAt(work, x, y, scaleX, scaleY, width, feather);
+        if (join.alpha > 0.0f) {
+            if (join.alpha > coverage) {
+                seedX = join.sourceX;
+                seedY = join.sourceY;
+                coverage = join.alpha;
+            }
+            distance = Min(distance, static_cast<double>(join.distance));
+        }
+    }
     if (coverage <= 0.0) {
         return pixel;
     }
@@ -327,7 +393,6 @@ __device__ Pixel CompositeStroke(const Work& work, Pixel pixel, Coordinate x, Co
     }
 
     if (settings.fillMode == 2) {
-        const auto distance = EdgeDistance<Square>(Max(0.0, dx - scaleX * 0.5), Max(0.0, dy - scaleY * 0.5));
         fraction = Unit(distance / width);
     }
     const auto color = textured ? Color{textureSample.red, textureSample.green, textureSample.blue}
@@ -353,23 +418,45 @@ __device__ Pixel RenderPixel(const Work& work, Coordinate x, Coordinate y, Index
     if (work.settings.sharpenSourceAlpha != 0 && hasOriginal && pixel.alpha > 0.0f && pixel.alpha < 1.0f) {
         pixel.alpha = SharpenAlpha(work, x, y, pixel.alpha);
     }
-    if (pixel.alpha >= 1.0f || work.columnNearest == 0) {
+    if (pixel.alpha >= 1.0f) {
         return pixel;
     }
-    const auto nearestRow = Scratch(work.columnNearest)[Offset(row, column, columns)];
-    if (nearestRow < 0) {
+    const auto nearestRow = work.columnNearest != 0
+        ? Scratch(work.columnNearest)[Offset(row, column, columns)] : -1;
+    const auto hasSeed = nearestRow >= 0;
+    if (!hasSeed && (work.traceCorners == 0 || work.joinPatches == 0)) {
         return pixel;
     }
-    const auto nearestColumn = Scratch(work.rowNearest)[Offset(nearestRow, column, columns)];
+    const auto nearestColumn = hasSeed ? Scratch(work.rowNearest)[Offset(nearestRow, column, columns)] : -1;
     const auto seedX = static_cast<Coordinate>(work.source.originX) + nearestColumn;
     const auto seedY = static_cast<Coordinate>(work.seeds.top) + nearestRow;
-    if (work.settings.squareCorners != 0) {
-        return CompositeStroke<true>(work, pixel, x, y, seedX, seedY, width, opacity);
+    const auto roundness = Unit(work.settings.cornerRoundness);
+    if (work.traceCorners != 0) {
+        return CompositeStroke<CornerProfile::Round, true>(work, pixel, x, y, seedX, seedY, width, opacity,
+                                                           roundness, hasSeed);
     }
-    return CompositeStroke<false>(work, pixel, x, y, seedX, seedY, width, opacity);
+    if (roundness == 0.0) {
+        return CompositeStroke<CornerProfile::Square>(work, pixel, x, y, seedX, seedY, width, opacity, roundness);
+    }
+    if (roundness == 1.0) {
+        return CompositeStroke<CornerProfile::Round>(work, pixel, x, y, seedX, seedY, width, opacity, roundness);
+    }
+    return CompositeStroke<CornerProfile::RoundedSquare>(work, pixel, x, y, seedX, seedY, width, opacity, roundness);
 }
 
 }  // namespace
+
+extern "C" __global__ void StrokeExtractAlpha(Work work)
+{
+    const auto column = static_cast<Index>(blockIdx.x * blockDim.x + threadIdx.x);
+    const auto row = static_cast<Index>(blockIdx.y * blockDim.y + threadIdx.y);
+    if (column >= work.source.width || row >= work.source.height) {
+        return;
+    }
+    const auto x = static_cast<Coordinate>(work.source.originX) + column;
+    const auto y = static_cast<Coordinate>(work.source.originY) + row;
+    reinterpret_cast<float*>(work.joinAlpha)[Offset(row, column, work.source.width)] = PixelAt(work.source, x, y)->alpha;
+}
 
 extern "C" __global__ void StrokeFindRowSeeds(Work work)
 {
@@ -413,10 +500,15 @@ extern "C" __global__ void StrokeFindColumnSeeds(Work work)
     if (column >= columns) {
         return;
     }
-    if (work.settings.squareCorners != 0) {
-        FindColumnSeeds<true>(work, column, columns);
+    const auto roundness = Unit(work.settings.cornerRoundness);
+    if (work.traceCorners != 0) {
+        FindColumnSeeds<CornerProfile::Round>(work, column, columns, roundness);
+    } else if (roundness == 0.0) {
+        FindColumnSeeds<CornerProfile::Square>(work, column, columns, roundness);
+    } else if (roundness == 1.0) {
+        FindColumnSeeds<CornerProfile::Round>(work, column, columns, roundness);
     } else {
-        FindColumnSeeds<false>(work, column, columns);
+        FindColumnSeeds<CornerProfile::RoundedSquare>(work, column, columns, roundness);
     }
 }
 

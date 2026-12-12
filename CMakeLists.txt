@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.21)
 
-project(MYStroke VERSION 1.6.3 LANGUAGES CXX)
+project(MYStroke VERSION 1.7.3 LANGUAGES CXX)
 
 option(CONTOUR_BUILD_PLUGIN "Build the After Effects plug-in" ON)
 option(MY_STROKE_ENABLE_CUDA "Compile and embed the NVIDIA CUDA kernels" OFF)
@@ -69,6 +69,7 @@ if(CONTOUR_BUILD_PLUGIN)
         set(cuda_types "${CMAKE_CURRENT_SOURCE_DIR}/src/StrokeCudaTypes.h")
         set(cuda_coverage "${CMAKE_CURRENT_SOURCE_DIR}/src/StrokeCoverage.h")
         set(cuda_texture "${CMAKE_CURRENT_SOURCE_DIR}/src/StrokeTexture.h")
+        set(cuda_joins "${CMAKE_CURRENT_SOURCE_DIR}/src/StrokeJoinCoverage.h")
         set(cuda_ptx "${CMAKE_CURRENT_BINARY_DIR}/StrokeCudaKernels.ptx")
         set(cuda_ptx_header "${CMAKE_CURRENT_BINARY_DIR}/StrokeCudaPtx.h")
         set(cuda_compile_options "${CMAKE_CURRENT_BINARY_DIR}/CudaCompilerOptions.txt")
@@ -78,12 +79,12 @@ if(CONTOUR_BUILD_PLUGIN)
             OUTPUT "${cuda_ptx_header}"
             BYPRODUCTS "${cuda_ptx}"
             COMMAND MYStrokeCompileCuda "${nvrtc_dll}" "${cuda_source}" "${cuda_types}" "${cuda_coverage}"
-                "${cuda_texture}" "${cuda_ptx}"
+                "${cuda_texture}" "${cuda_joins}" "${cuda_ptx}"
                 "${MY_STROKE_CUDA_ARCHITECTURE}"
             COMMAND "${CMAKE_COMMAND}" "-DINPUT=${cuda_ptx}" "-DOUTPUT=${cuda_ptx_header}"
                 -DACCESSOR=StrokeCudaPtx -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/EmbedBytes.cmake"
             DEPENDS MYStrokeCompileCuda "${nvrtc_dll}" "${cuda_source}" "${cuda_types}" "${cuda_coverage}"
-                "${cuda_texture}" "${cuda_compile_options}"
+                "${cuda_texture}" "${cuda_joins}" "${cuda_compile_options}"
                 "${CMAKE_CURRENT_SOURCE_DIR}/cmake/EmbedBytes.cmake"
             COMMENT "Compiling and embedding the NVIDIA CUDA kernels"
             VERBATIM)

@@ -72,13 +72,26 @@ struct Footprint {
     double farY;
 };
 
-template<bool Square>
-MY_STROKE_COVERAGE_INLINE double EdgeDistance(double x, double y)
+enum class CornerProfile { Square, Round, RoundedSquare };
+
+template<CornerProfile Profile>
+MY_STROKE_COVERAGE_INLINE double EdgeDistance(double x, double y, double roundness)
 {
-    if constexpr (Square) {
+    if constexpr (Profile == CornerProfile::Square) {
         return Max(x, y);
-    } else {
+    } else if constexpr (Profile == CornerProfile::Round) {
         return Sqrt(x * x + y * y);
+    } else {
+        const auto straight = 1.0 - roundness;
+        const auto longest = Max(x, y);
+        if (Min(x, y) <= straight * longest) {
+            return longest;
+        }
+        // Solve for the radius of a square core plus circular corners passing through (x, y).
+        const auto squaredLength = x * x + y * y;
+        const auto difference = straight * (x - y);
+        const auto discriminant = roundness * roundness * squaredLength - difference * difference;
+        return squaredLength / (straight * (x + y) + Sqrt(Max(0.0, discriminant)));
     }
 }
 
@@ -92,9 +105,9 @@ MY_STROKE_COVERAGE_INLINE double CircleIntegral(double x, double radius, double 
     return 0.5 * (x * CircleHeight(squaredRadius, x) + squaredRadius * ArcSin(Unit(x / radius)));
 }
 
-template<bool Square>
+template<CornerProfile Profile>
 MY_STROKE_COVERAGE_INLINE double HardCoverage(const Footprint& pixel, double radius,
-                                              double nearest, double farthest)
+                                              double nearest, double farthest, double roundness)
 {
     if (radius <= nearest) {
         return 0.0;
@@ -104,17 +117,36 @@ MY_STROKE_COVERAGE_INLINE double HardCoverage(const Footprint& pixel, double rad
     }
     const auto width = pixel.farX - pixel.nearX;
     const auto height = pixel.farY - pixel.nearY;
-    if constexpr (Square) {
+    if constexpr (Profile == CornerProfile::Square) {
         const auto x = Unit((radius - pixel.nearX) / width);
         const auto y = Unit((radius - pixel.nearY) / height);
         return x * y;
-    } else {
+    } else if constexpr (Profile == CornerProfile::Round) {
         // Integrate the circular part of the seed rectangle's expansion within this pixel.
         const auto squaredRadius = radius * radius;
         const auto flatRight = Clamp(CircleHeight(squaredRadius, pixel.farY), pixel.nearX, pixel.farX);
         const auto curveRight = Min(pixel.farX, CircleHeight(squaredRadius, pixel.nearY));
         const auto area = (flatRight - pixel.nearX) * height + CircleIntegral(curveRight, radius, squaredRadius)
             - CircleIntegral(flatRight, radius, squaredRadius) - pixel.nearY * (curveRight - flatRight);
+        return Unit(area / (width * height));
+    } else {
+        // Split the pixel into the core, two straight strips and the quarter-circle at the corner.
+        const auto inset = radius * (1.0 - roundness);
+        const auto corner = radius * roundness;
+        const auto coreWidth = Clamp(inset - pixel.nearX, 0.0, width);
+        const auto coreHeight = Clamp(inset - pixel.nearY, 0.0, height);
+        const auto arcWidth = width - coreWidth;
+        const auto arcHeight = height - coreHeight;
+        const auto arcX = Max(0.0, pixel.nearX - inset);
+        const auto arcY = Max(0.0, pixel.nearY - inset);
+        auto area = coreWidth * coreHeight + coreHeight * Clamp(corner - arcX, 0.0, arcWidth)
+            + coreWidth * Clamp(corner - arcY, 0.0, arcHeight);
+        if (arcWidth > 0.0 && arcHeight > 0.0) {
+            const Footprint arc{arcX, arcX + arcWidth, arcY, arcY + arcHeight};
+            const auto near = EdgeDistance<CornerProfile::Round>(arc.nearX, arc.nearY, roundness);
+            const auto far = EdgeDistance<CornerProfile::Round>(arc.farX, arc.farY, roundness);
+            area += arcWidth * arcHeight * HardCoverage<CornerProfile::Round>(arc, corner, near, far, roundness);
+        }
         return Unit(area / (width * height));
     }
 }
@@ -137,17 +169,17 @@ MY_STROKE_COVERAGE_INLINE double AxisCoverage(double near, double scale, double 
     return Unit(hard + strength * feather * (FeatherIntegral(to) - FeatherIntegral(from)) / scale);
 }
 
-template<bool Square>
+template<CornerProfile Profile>
 MY_STROKE_COVERAGE_INLINE double FeatherSample(const Footprint& pixel, double nearest, double farthest,
-                                               double t, double width, double feather)
+                                               double t, double width, double feather, double roundness)
 {
     const auto radius = width + feather * t;
-    return 6.0 * t * (1.0 - t) * HardCoverage<Square>(pixel, radius, nearest, farthest);
+    return 6.0 * t * (1.0 - t) * HardCoverage<Profile>(pixel, radius, nearest, farthest, roundness);
 }
 
-template<bool Square>
+template<CornerProfile Profile>
 MY_STROKE_COVERAGE_INLINE double StrokeCoverage(double x, double y, double scaleX, double scaleY,
-                                                double width, double feather)
+                                                double width, double feather, double roundness)
 {
     if (x == 0.0 && y == 0.0) {
         return Unit(width / Min(scaleX, scaleY));
@@ -160,13 +192,13 @@ MY_STROKE_COVERAGE_INLINE double StrokeCoverage(double x, double y, double scale
     }
 
     const Footprint pixel{x - scaleX, x, y - scaleY, y};
-    const auto nearest = EdgeDistance<Square>(pixel.nearX, pixel.nearY);
+    const auto nearest = EdgeDistance<Profile>(pixel.nearX, pixel.nearY, roundness);
     if (nearest >= width + feather) {
         return 0.0;
     }
-    const auto farthest = EdgeDistance<Square>(pixel.farX, pixel.farY);
+    const auto farthest = EdgeDistance<Profile>(pixel.farX, pixel.farY, roundness);
     if (feather == 0.0 || farthest <= width) {
-        return HardCoverage<Square>(pixel, width, nearest, farthest);
+        return HardCoverage<Profile>(pixel, width, nearest, farthest, roundness);
     }
 
     // Integrate the feather over concentric radii with three Gauss-Legendre samples.
@@ -175,14 +207,29 @@ MY_STROKE_COVERAGE_INLINE double StrokeCoverage(double x, double y, double scale
     const auto half = (to - from) * 0.5;
     const auto middle = (from + to) * 0.5;
     constexpr double node = 0.7745966692414834;
-    const auto before = FeatherSample<Square>(pixel, nearest, farthest, middle - half * node, width, feather);
-    const auto after = FeatherSample<Square>(pixel, nearest, farthest, middle + half * node, width, feather);
-    const auto center = FeatherSample<Square>(pixel, nearest, farthest, middle, width, feather);
+    const auto before = FeatherSample<Profile>(pixel, nearest, farthest, middle - half * node, width, feather, roundness);
+    const auto after = FeatherSample<Profile>(pixel, nearest, farthest, middle + half * node, width, feather, roundness);
+    const auto center = FeatherSample<Profile>(pixel, nearest, farthest, middle, width, feather, roundness);
     const auto partial = (5.0 / 9.0) * (before + after) + (8.0 / 9.0) * center;
     const auto feathered = Unit(1.0 - SmoothStep(to) + half * partial);
     // Limit the soft extension of strokes that are thinner than one sample.
-    const auto pitch = Square ? (x >= y ? scaleX : scaleY) : (x * scaleX + y * scaleY) / farthest;
-    const auto hard = HardCoverage<Square>(pixel, width, nearest, farthest);
+    const auto pitch = [&] {
+        if constexpr (Profile == CornerProfile::RoundedSquare) {
+            const auto straight = 1.0 - roundness;
+            const auto inset = straight * farthest;
+            if (Min(x, y) <= inset) {
+                return x >= y ? scaleX : scaleY;
+            }
+            // Project the sample size along the local gradient of the rounded-square distance.
+            const auto arcX = x - inset;
+            const auto arcY = y - inset;
+            return (arcX * scaleX + arcY * scaleY)
+                / (straight * (arcX + arcY) + roundness * roundness * farthest);
+        } else {
+            return Profile == CornerProfile::Square ? (x >= y ? scaleX : scaleY) : (x * scaleX + y * scaleY) / farthest;
+        }
+    }();
+    const auto hard = HardCoverage<Profile>(pixel, width, nearest, farthest, roundness);
     return hard + Unit(width / pitch) * (feathered - hard);
 }
 
@@ -208,9 +255,9 @@ MY_STROKE_COVERAGE_INLINE bool CanRefineHorizontalReach(int direction, SampleAlp
     return false;
 }
 
-template<bool Square, class SampleAlpha>
+template<CornerProfile Profile, class SampleAlpha>
 MY_STROKE_COVERAGE_INLINE double ContourAdjustment(double dx, double dy, double scaleX, double scaleY,
-                                                   double threshold, SampleAlpha sample)
+                                                   double threshold, double roundness, SampleAlpha sample)
 {
     const auto steps = Max(Abs(dx), Abs(dy));
     const auto rayX = Abs(dx) / steps;
@@ -256,41 +303,47 @@ MY_STROKE_COVERAGE_INLINE double ContourAdjustment(double dx, double dy, double 
         crossing = (inside + outside) * 0.5;
     }
     // The hard seed rectangle starts halfway along the same ray.
-    return (crossing - 0.5) * EdgeDistance<Square>(rayX * scaleX, rayY * scaleY);
+    return (crossing - 0.5) * EdgeDistance<Profile>(rayX * scaleX, rayY * scaleY, roundness);
 }
 
-template<bool Square>
-MY_STROKE_COVERAGE_INLINE bool WithinRadius(double x, double y, double radius)
+template<CornerProfile Profile>
+MY_STROKE_COVERAGE_INLINE bool WithinRadius(double x, double y, double radius, double roundness)
 {
-    if constexpr (Square) {
+    if constexpr (Profile == CornerProfile::Square) {
         return Max(x, y) < radius;
-    } else {
+    } else if constexpr (Profile == CornerProfile::Round) {
         return x * x + y * y < radius * radius;
+    } else {
+        const auto inset = radius * (1.0 - roundness);
+        const auto corner = radius * roundness;
+        const auto arcX = Max(0.0, x - inset);
+        const auto arcY = Max(0.0, y - inset);
+        return arcX * arcX + arcY * arcY < corner * corner;
     }
 }
 
-template<bool Square, class SampleAlpha>
+template<CornerProfile Profile, class SampleAlpha>
 MY_STROKE_COVERAGE_INLINE double ContouredStrokeCoverage(double dx, double dy, double scaleX, double scaleY,
                                                         double width, double feather, double threshold,
-                                                        SampleAlpha sample)
+                                                        double roundness, SampleAlpha sample)
 {
     const auto x = Abs(dx) * scaleX;
     const auto y = Abs(dy) * scaleY;
     if (x == 0.0 && y == 0.0) {
-        return StrokeCoverage<Square>(x, y, scaleX, scaleY, width, feather);
+        return StrokeCoverage<Profile>(x, y, scaleX, scaleY, width, feather, roundness);
     }
 
     // Only the outer band can change after the at-most-half-pixel-diameter correction.
     const auto guard = (scaleX + scaleY) * 0.5;
-    if (width > guard && WithinRadius<Square>(x, y, width - guard)) {
+    if (width > guard && WithinRadius<Profile>(x, y, width - guard, roundness)) {
         return 1.0;
     }
-    if (!WithinRadius<Square>(Max(0.0, x - scaleX), Max(0.0, y - scaleY), width + feather + guard)) {
+    if (!WithinRadius<Profile>(Max(0.0, x - scaleX), Max(0.0, y - scaleY), width + feather + guard, roundness)) {
         return 0.0;
     }
 
-    const auto refinedWidth = width + ContourAdjustment<Square>(dx, dy, scaleX, scaleY, threshold, sample);
-    return refinedWidth > 0.0 ? StrokeCoverage<Square>(x, y, scaleX, scaleY, refinedWidth, feather) : 0.0;
+    const auto refinedWidth = width + ContourAdjustment<Profile>(dx, dy, scaleX, scaleY, threshold, roundness, sample);
+    return refinedWidth > 0.0 ? StrokeCoverage<Profile>(x, y, scaleX, scaleY, refinedWidth, feather, roundness) : 0.0;
 }
 
 }  // namespace stroke::coverage

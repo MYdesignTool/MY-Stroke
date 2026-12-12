@@ -50,7 +50,8 @@ struct Settings {
     float opacity = 1.0f;
     float pixelSizeX = 1.0f;
     float pixelSizeY = 1.0f;
-    bool squareCorners = false;
+    float cornerRoundness = 1.0f;
+    bool contourCorners = false;
     bool sharpenSourceAlpha = false;
     Color solidColor{1.0f, 1.0f, 1.0f};
     Color gradientStart{1.0f, 1.0f, 1.0f};
@@ -76,7 +77,12 @@ GradientProjection ProjectGradientAxis(const Settings& settings);
 
 // Width and feather are in the same units as the size of one rendered pixel.
 // Pad an output request by this many rendered pixels on each side of the axis.
-int Padding(const Settings& settings, float pixelSize);
+inline bool UsesContourCorners(const Settings& settings)
+{
+    return settings.contourCorners && settings.cornerRoundness < 1.0f && settings.width > 0 && settings.opacity > 0;
+}
+
+int Padding(const Settings& settings, float pixelSize, bool extendedMiter = true);
 
 // The source and destination use straight alpha, the same format and workspace coordinates.
 // A tiled destination requires the corresponding padded source rectangle.

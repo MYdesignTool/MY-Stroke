@@ -6,14 +6,17 @@
 #include "StrokeCuda.h"
 #include "StrokeCudaPtx.h"
 #include "StrokeCudaTypes.h"
+#include "StrokeJoinSetup.h"
 #include "StrokeSuites.h"
 
 #include <Windows.h>
 
 #include <algorithm>
 #include <cstdint>
+#include <cstring>
 #include <limits>
 #include <memory>
+#include <vector>
 
 namespace stroke::gpu {
 namespace {
@@ -39,6 +42,8 @@ public:
             Load(function, "cuModuleGetFunction");
             Load(launch, "cuLaunchKernel");
             Load(synchronize, "cuStreamSynchronize");
+            Load(download, "cuMemcpyDtoHAsync_v2");
+            Load(upload, "cuMemcpyHtoDAsync_v2");
         }
     }
 
@@ -48,7 +53,8 @@ public:
 
     bool Available() const
     {
-        return init && push && pop && loadModule && unloadModule && function && launch && synchronize;
+        return init && push && pop && loadModule && unloadModule && function && launch && synchronize &&
+               download && upload;
     }
 
     CudaResult (WINAPI* init)(unsigned) = nullptr;
@@ -60,6 +66,8 @@ public:
     CudaResult (WINAPI* launch)(CudaFunction, unsigned, unsigned, unsigned, unsigned, unsigned,
                                unsigned, unsigned, CudaStream, void**, void**) = nullptr;
     CudaResult (WINAPI* synchronize)(CudaStream) = nullptr;
+    CudaResult (WINAPI* download)(void*, cuda::DeviceAddress, std::size_t, CudaStream) = nullptr;
+    CudaResult (WINAPI* upload)(cuda::DeviceAddress, const void*, std::size_t, CudaStream) = nullptr;
 
 private:
     template<class Function>
@@ -108,28 +116,45 @@ struct Device {
     CudaFunction findRows = nullptr;
     CudaFunction findColumns = nullptr;
     CudaFunction compose = nullptr;
+    CudaFunction extractAlpha = nullptr;
 };
 
 class Scratch {
 public:
-    Scratch(const PF_GPUDeviceSuite1& device, PF_ProgPtr effect, A_u_long index)
-        : device_(device), effect_(effect), index_(index) {}
-    ~Scratch() { if (memory_) { device_.FreeDeviceMemory(effect_, index_, memory_); } }
+    enum class Location { Device, Host };
+
+    Scratch(const PF_GPUDeviceSuite1& device, PF_ProgPtr effect, A_u_long index,
+            Location location = Location::Device)
+        : device_(device), effect_(effect), index_(index), location_(location) {}
+    ~Scratch()
+    {
+        if (memory_) {
+            if (location_ == Location::Host) {
+                device_.FreeHostMemory(effect_, index_, memory_);
+            } else {
+                device_.FreeDeviceMemory(effect_, index_, memory_);
+            }
+        }
+    }
     Scratch(const Scratch&) = delete;
     Scratch& operator=(const Scratch&) = delete;
 
     PF_Err Allocate(std::size_t bytes)
     {
-        const PF_Err err = device_.AllocateDeviceMemory(effect_, index_, bytes, &memory_);
+        const PF_Err err = location_ == Location::Host
+            ? device_.AllocateHostMemory(effect_, index_, bytes, &memory_)
+            : device_.AllocateDeviceMemory(effect_, index_, bytes, &memory_);
         return !err && !memory_ ? PF_Err_OUT_OF_MEMORY : err;
     }
 
     std::uint64_t Address() const { return reinterpret_cast<std::uintptr_t>(memory_); }
+    void* Data() const { return memory_; }
 
 private:
     const PF_GPUDeviceSuite1& device_;
     PF_ProgPtr effect_;
     A_u_long index_;
+    Location location_;
     void* memory_ = nullptr;
 };
 
@@ -163,7 +188,7 @@ cuda::Settings DeviceSettings(const Settings& settings)
     const auto& t = gradient.numerator;
     const auto& w = gradient.denominator;
     return {
-        static_cast<int>(settings.fillMode), settings.squareCorners, settings.sharpenSourceAlpha,
+        static_cast<int>(settings.fillMode), settings.cornerRoundness, settings.sharpenSourceAlpha,
         settings.width, settings.feather, settings.alphaThreshold, settings.opacity, settings.pixelSizeX,
         settings.pixelSizeY, color(settings.solidColor), color(settings.gradientStart), color(settings.gradientEnd),
         settings.gradientStartOpacity, settings.gradientEndOpacity,
@@ -204,6 +229,117 @@ CudaResult Launch(const Device& device, CudaFunction kernel, CudaStream stream, 
     const auto gridHeight = (static_cast<unsigned>(height) + blockHeight - 1) / blockHeight;
     return device.driver.launch(kernel, gridWidth, gridHeight, 1, blockWidth, blockHeight, 1, 0,
                                 stream, args, nullptr);
+}
+
+PF_Err PrepareGpuJoins(PF_InData* in, const PF_GPUDeviceSuite1& devices, A_u_long index, const Device& device,
+                      CudaStream stream, cuda::Work& work, const Settings& settings, Scratch& joinMemory)
+{
+    if (!UsesContourCorners(settings) || !work.source.data ||
+        (settings.fillMode == FillMode::Texture && !work.texture.data)) {
+        return PF_Err_NONE;
+    }
+    const auto source = Bounds(work.source);
+    const auto output = Bounds(work.destination);
+    if (!HasArea(source) || !HasArea(output)) {
+        return PF_Err_NONE;
+    }
+
+    // Keep source colors and the destination on the device. Only the compact
+    // alpha plane is needed to trace the same contour used by software rendering.
+    Scratch hostAlpha(devices, in->effect_ref, index, Scratch::Location::Host);
+    const auto alphaBytes = static_cast<std::size_t>(work.source.width) * work.source.height * sizeof(float);
+    if (const auto err = hostAlpha.Allocate(alphaBytes)) {
+        return err;
+    }
+    {
+        Scratch deviceAlpha(devices, in->effect_ref, index);
+        if (const auto err = deviceAlpha.Allocate(alphaBytes)) {
+            return err;
+        }
+        work.joinAlpha = deviceAlpha.Address();
+        auto result = Launch(device, device.extractAlpha, stream, work, work.source.width, work.source.height, 16, 16);
+        if (result == kSuccess) {
+            result = device.driver.download(hostAlpha.Data(), work.joinAlpha, alphaBytes, stream);
+        }
+        const auto sync = device.driver.synchronize(stream);
+        if (result != kSuccess || sync != kSuccess) {
+            return PF_Err_INTERNAL_STRUCT_DAMAGED;
+        }
+        work.joinAlpha = 0;
+    }
+
+    const auto* plane = static_cast<const float*>(hostAlpha.Data());
+    const auto joins = miter::PrepareJoins(source.left, source.top, source.right, source.bottom,
+        output.left, output.top, output.right, output.bottom, settings, [&](std::int64_t x, std::int64_t y) {
+            return coverage::Unit(plane[(y - source.top) * work.source.width + (x - source.left)]);
+        });
+    work.traceCorners = joins.traceCorners;
+    if (joins.patches.empty()) {
+        return PF_Err_NONE;
+    }
+    if (joins.patches.size() > static_cast<std::size_t>(std::numeric_limits<cuda::Index>::max())) {
+        return PF_Err_OUT_OF_MEMORY;
+    }
+
+    const auto tile = cuda::joinTileSize;
+    const auto tilesX = (output.right - output.left - 1) / tile + 1;
+    const auto tilesY = (output.bottom - output.top - 1) / tile + 1;
+    const auto tileCount = static_cast<std::size_t>(tilesX) * tilesY;
+    const auto visitTiles = [&](const miter::JoinCoverage& patch, const auto& visit) {
+        const auto left = (patch.left - output.left) / tile;
+        const auto top = (patch.top - output.top) / tile;
+        const auto right = (patch.right - 1 - output.left) / tile;
+        const auto bottom = (patch.bottom - 1 - output.top) / tile;
+        for (int y = top; y <= bottom; ++y) {
+            for (int x = left; x <= right; ++x) {
+                visit(static_cast<std::size_t>(y) * tilesX + x);
+            }
+        }
+    };
+
+    std::vector<cuda::Index> offsets(tileCount + 1);
+    for (const auto& patch : joins.patches) {
+        visitTiles(patch, [&](std::size_t i) { ++offsets[i + 1]; });
+    }
+    for (std::size_t i = 1; i < offsets.size(); ++i) {
+        if (offsets[i] > std::numeric_limits<cuda::Index>::max() - offsets[i - 1]) {
+            return PF_Err_OUT_OF_MEMORY;
+        }
+        offsets[i] += offsets[i - 1];
+    }
+    std::vector<cuda::Index> indices(static_cast<std::size_t>(offsets.back()));
+    auto cursors = offsets;
+    for (std::size_t i = 0; i < joins.patches.size(); ++i) {
+        visitTiles(joins.patches[i], [&](std::size_t bin) {
+            indices[cursors[bin]++] = static_cast<cuda::Index>(i);
+        });
+    }
+
+    const auto patchBytes = joins.patches.size() * sizeof(miter::JoinCoverage);
+    const auto offsetBytes = offsets.size() * sizeof(cuda::Index);
+    const auto indexBytes = indices.size() * sizeof(cuda::Index);
+    const auto bytes = patchBytes + offsetBytes + indexBytes;
+    Scratch uploadBuffer(devices, in->effect_ref, index, Scratch::Location::Host);
+    if (const auto err = joinMemory.Allocate(bytes)) {
+        return err;
+    }
+    if (const auto err = uploadBuffer.Allocate(bytes)) {
+        return err;
+    }
+    auto* uploadData = static_cast<std::byte*>(uploadBuffer.Data());
+    std::memcpy(uploadData, joins.patches.data(), patchBytes);
+    std::memcpy(uploadData + patchBytes, offsets.data(), offsetBytes);
+    std::memcpy(uploadData + patchBytes + offsetBytes, indices.data(), indexBytes);
+    const auto result = device.driver.upload(joinMemory.Address(), uploadData, bytes, stream);
+    const auto sync = device.driver.synchronize(stream);
+    if (result != kSuccess || sync != kSuccess) {
+        return PF_Err_INTERNAL_STRUCT_DAMAGED;
+    }
+    work.joinPatches = joinMemory.Address();
+    work.joinTileOffsets = work.joinPatches + patchBytes;
+    work.joinTileIndices = work.joinTileOffsets + offsetBytes;
+    work.joinTilesX = tilesX;
+    return PF_Err_NONE;
 }
 
 PF_Err RenderBands(PF_InData* in, const PF_GPUDeviceSuite1& devices, A_u_long index,
@@ -286,7 +422,8 @@ PF_Err Setup(PF_InData* in, PF_OutData* out, PF_GPUDeviceSetupExtra& extra)
     if (!context || device->driver.loadModule(&device->module, StrokeCudaPtx()) != kSuccess ||
         device->driver.function(&device->findRows, device->module, "StrokeFindRowSeeds") != kSuccess ||
         device->driver.function(&device->findColumns, device->module, "StrokeFindColumnSeeds") != kSuccess ||
-        device->driver.function(&device->compose, device->module, "StrokeCompose") != kSuccess) {
+        device->driver.function(&device->compose, device->module, "StrokeCompose") != kSuccess ||
+        device->driver.function(&device->extractAlpha, device->module, "StrokeExtractAlpha") != kSuccess) {
         return PF_Err_NONE;
     }
 
@@ -333,6 +470,11 @@ PF_Err Render(PF_InData* in, const PF_SmartRenderInput& request, PF_EffectWorld*
     }
     work.settings = DeviceSettings(settings);
     work.textureMapping = settings.texture;
+    Scratch joinMemory(*devices, in->effect_ref, request.device_index);
+    err = PrepareGpuJoins(in, *devices, request.device_index, *device, info.command_queuePV, work, settings, joinMemory);
+    if (err) {
+        return err;
+    }
     return RenderBands(in, *devices, request.device_index, *device, info.command_queuePV, work, settings);
 }
 

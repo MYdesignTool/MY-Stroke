@@ -55,13 +55,15 @@ enum ParamIndex {
     TextureScale,
     TextureTilingMode,
     TextureGroupEnd,
-    SquareCorners,
+    CornerRoundness,
     AlphaThreshold,
     SharpenAlpha,
     VisualWidth,
     ConvertToCompositionPixels,
     GradientReferenceFirst,
     GradientReferenceLast = GradientReferenceFirst + 8,
+    LegacySquareCorners,
+    UseLegacyCorners,
     ParamCount,
 };
 
@@ -77,7 +79,7 @@ enum ParamId {
     GradientStartId = 8,
     GradientEndId = 9,
     GradientGroupEndId = 10,
-    SquareCornersId = 11,
+    LegacySquareCornersId = 11,
     VisualWidthId = 12,
     SharpenAlphaId = 13,
     ConvertToCompositionPixelsId = 14,
@@ -93,6 +95,8 @@ enum ParamId {
     TextureTilingModeId = 24,
     TextureGroupEndId = 25,
     GradientReferenceFirstId = 26,
+    CornerRoundnessId = 35,
+    UseLegacyCornersId = 36,
 };
 
 constexpr A_long kInputCheckout = 0;
@@ -144,8 +148,7 @@ struct UiLabels {
     UiLabel endPoint{"End Point", L"结束点"};
     UiLabel end{"End Color", L"结束颜色"};
     UiLabel endOpacity{"End Opacity", L"结束不透明度"};
-    UiLabel square{"Square Corners", L"方角"};
-    UiLabel useSquare{"Use Square Corners", L"使用方角"};
+    UiLabel cornerRoundness{"Corner Roundness", L"圆角程度"};
     UiLabel visualWidth{"Visual Width", L"视觉粗细"};
     UiLabel keepVisualWidth{"Keep Visual Width", L"保持视觉粗细"};
     UiLabel sharpenAlpha{"Sharpen Source Alpha", L"锐化源 Alpha 边缘"};
@@ -176,7 +179,7 @@ const UiLabels& Labels()
     return labels;
 }
 
-static_assert(STROKE_VERSION == PF_VERSION(1, 6, 3, PF_Stage_RELEASE, 1));
+static_assert(STROKE_VERSION == PF_VERSION(1, 7, 3, PF_Stage_RELEASE, 1));
 static_assert(STROKE_OUT_FLAGS == (PF_OutFlag_DEEP_COLOR_AWARE | PF_OutFlag_I_EXPAND_BUFFER |
                                    PF_OutFlag_SEND_UPDATE_PARAMS_UI | PF_OutFlag_I_DO_DIALOG));
 static_assert(STROKE_OUT_FLAGS2 ==
@@ -270,8 +273,9 @@ PF_Err ParamsSetup(PF_InData* in_data, PF_OutData* out_data)
                   text.textureTilingModes.Get(), fillFlags, TextureTilingModeId);
     def = {};
     PF_END_TOPIC(TextureGroupEndId);
-    def = {};
-    PF_ADD_CHECKBOX(text.square.Get(), text.useSquare.Get(), FALSE, 0, SquareCornersId);
+    PF_ADD_FLOAT_SLIDERX(text.cornerRoundness.Get(), 0, 100, 0, 100, 100,
+                         PF_Precision_TENTHS, PF_ValueDisplayFlag_PERCENT, PF_ParamFlag_SUPERVISE,
+                         CornerRoundnessId);
     PF_ADD_FLOAT_SLIDERX(text.threshold.Get(), 0, 255, 0, 255, 128,
                          PF_Precision_TENTHS, 0, 0, AlphaThresholdId);
     PF_ADD_CHECKBOXX(text.sharpenAlpha.Get(), FALSE, 0, SharpenAlphaId);
@@ -285,6 +289,23 @@ PF_Err ParamsSetup(PF_InData* in_data, PF_OutData* out_data)
         def.ui_flags = PF_PUI_INVISIBLE;
         PF_ADD_FLOAT_SLIDER("Gradient Reference", -kReferenceLimit, kReferenceLimit, -1, 1, 0, 0,
                             PF_Precision_TEN_THOUSANDTHS, 0, 0, GradientReferenceFirstId + index);
+    }
+    def = {};
+    def.ui_flags = PF_PUI_INVISIBLE;
+    PF_ADD_CHECKBOX("Legacy Square Corners", "", FALSE, 0, LegacySquareCornersId);
+
+    // Old effects keep their checkbox stream (including HOLD keys) until the slider is edited.
+    def = {};
+    def.param_type = PF_Param_CHECKBOX;
+    def.flags = PF_ParamFlag_USE_VALUE_FOR_OLD_PROJECTS | PF_ParamFlag_CANNOT_TIME_VARY;
+    def.ui_flags = PF_PUI_INVISIBLE;
+    PF_STRNNCPY(def.name, "Use Legacy Corners", sizeof(def.name));
+    def.u.bd.u.nameptr = "";
+    def.u.bd.value = TRUE;
+    def.u.bd.dephault = FALSE;
+    def.uu.id = UseLegacyCornersId;
+    if (const auto err = PF_ADD_PARAM(in_data, -1, &def)) {
+        return err;
     }
     out_data->num_params = ParamCount;
     return PF_Err_NONE;
@@ -405,6 +426,17 @@ std::array<double, 9> RenderProjection(PF_InData* in_data, double downsampleX, d
     return projection;
 }
 
+void ReadCornerSettings(PF_ParamDef* const params[], stroke::Settings& settings)
+{
+    const auto roundness = params[CornerRoundness]->u.fs_d.value;
+    settings.cornerRoundness = std::isfinite(roundness)
+        ? static_cast<float>(std::clamp(roundness, 0.0, 100.0) * 0.01) : 1.0f;
+    settings.contourCorners = !params[UseLegacyCorners]->u.bd.value;
+    if (!settings.contourCorners) {
+        settings.cornerRoundness = params[LegacySquareCorners]->u.bd.value ? 0.0f : 1.0f;
+    }
+}
+
 void ReadAppearance(PF_InData* in_data, PF_ParamDef* const params[], stroke::Settings& settings,
                     stroke::Point pointOffset, stroke::Point renderOrigin)
 {
@@ -413,7 +445,7 @@ void ReadAppearance(PF_InData* in_data, PF_ParamDef* const params[], stroke::Set
         settings.fillMode = static_cast<stroke::FillMode>(mode);
     }
     settings.alphaThreshold = static_cast<float>(params[AlphaThreshold]->u.fs_d.value);
-    settings.squareCorners = params[SquareCorners]->u.bd.value != 0;
+    ReadCornerSettings(params, settings);
     if (settings.fillMode == stroke::FillMode::SourceColor || settings.fillMode == stroke::FillMode::Texture) {
         return;
     }
@@ -531,6 +563,18 @@ PF_LRect Intersected(const PF_LRect& a, const PF_LRect& b)
     return HasArea(result) ? result : PF_LRect{};
 }
 
+PF_LRect United(const PF_LRect& a, const PF_LRect& b)
+{
+    if (!HasArea(a)) {
+        return b;
+    }
+    if (!HasArea(b)) {
+        return a;
+    }
+    return {std::min(a.left, b.left), std::min(a.top, b.top),
+            std::max(a.right, b.right), std::max(a.bottom, b.bottom)};
+}
+
 void DeleteSettings(void* data)
 {
     delete static_cast<stroke::Settings*>(data);
@@ -541,7 +585,7 @@ PF_Err PreRender(PF_InData* in_data, PF_PreRenderExtra* extra)
     constexpr ParamIndex renderParams[] = {
         Mode, Width, SolidColor, AlphaThreshold, Feather, Opacity,
         GradientStartPoint, GradientStart, GradientStartOpacity, GradientEndPoint, GradientEnd,
-        GradientEndOpacity, SquareCorners, VisualWidth, SharpenAlpha,
+        GradientEndOpacity, CornerRoundness, VisualWidth, SharpenAlpha, LegacySquareCorners, UseLegacyCorners,
     };
     std::array<PF_ParamDef, ParamCount> values{};
     std::array<PF_ParamDef*, ParamCount> params{};
@@ -623,6 +667,11 @@ PF_Err PreRender(PF_InData* in_data, PF_PreRenderExtra* extra)
     const int padY = stroke::Padding(settings, settings.pixelSizeY);
     PF_RenderRequest request = extra->input->output_request;
     request.rect = Expanded(request.rect, padX, padY);
+    const bool traceCorners = stroke::UsesContourCorners(settings);
+    if (traceCorners) {
+        // Join detection needs whole contours even for small or tiled output requests.
+        request.rect = {-PF_MAX_WORLD_WIDTH, -PF_MAX_WORLD_HEIGHT, PF_MAX_WORLD_WIDTH, PF_MAX_WORLD_HEIGHT};
+    }
     request.channel_mask |= PF_ChannelMask_ARGB;
     request.field = PF_Field_FRAME;
 
@@ -640,12 +689,14 @@ PF_Err PreRender(PF_InData* in_data, PF_PreRenderExtra* extra)
     const bool hasAllInput = HasArea(inputBounds) &&
                              available.left <= inputBounds.left && available.top <= inputBounds.top &&
                              available.right >= inputBounds.right && available.bottom >= inputBounds.bottom;
-    // When every source pixel is available, return the full outline beyond the layer bounds.
+    output.result_rect = Intersected(extra->input->output_request.rect, expandedResult);
     if ((padX || padY) && hasAllInput && HasArea(extra->input->output_request.rect)) {
-        output.result_rect = expandedResult;
+        // Keep ordinary overscan for layer edges. The larger acute-tip envelope
+        // is only returned where the host actually requested those pixels.
+        const auto ordinary = Expanded(available, stroke::Padding(settings, settings.pixelSizeX, false),
+                                       stroke::Padding(settings, settings.pixelSizeY, false));
+        output.result_rect = United(output.result_rect, ordinary);
         output.flags |= PF_RenderOutputFlag_RETURNS_EXTRA_PIXELS;
-    } else {
-        output.result_rect = Intersected(extra->input->output_request.rect, expandedResult);
     }
     output.max_result_rect = Expanded(input.max_result_rect, padX, padY);
     output.solid = !padX && !padY && input.solid;
@@ -726,7 +777,8 @@ PF_Err SmartRender(PF_InData* in_data, PF_SmartRenderExtra* extra, bool useGpu =
 
 PF_Err FrameSetup(PF_InData* in_data, PF_OutData* out_data, PF_ParamDef* params[])
 {
-    const auto settings = ReadGeometry(in_data, params);
+    auto settings = ReadGeometry(in_data, params);
+    ReadCornerSettings(params, settings);
     const int padX = stroke::Padding(settings, settings.pixelSizeX);
     const int padY = stroke::Padding(settings, settings.pixelSizeY);
     const auto& input = params[Input]->u.ld;
@@ -926,6 +978,11 @@ void EditGradientReference(PF_InData* in_data, PF_ParamDef* params[], PF_ParamIn
 PF_Err UserChangedParam(PF_InData* in_data, PF_OutData* out_data, PF_ParamDef* params[],
                         const PF_UserChangedParamExtra* extra)
 {
+    if (extra && extra->param_index == CornerRoundness && params && params[UseLegacyCorners] &&
+        params[UseLegacyCorners]->u.bd.value) {
+        params[UseLegacyCorners]->u.bd.value = FALSE;
+        params[UseLegacyCorners]->uu.change_flags = PF_ChangeFlag_CHANGED_VALUE;
+    }
     if (extra && (extra->param_index == Mode || extra->param_index == GradientStartPoint ||
                   extra->param_index == GradientEndPoint)) {
         EditGradientReference(in_data, params, extra->param_index);

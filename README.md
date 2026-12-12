@@ -12,9 +12,9 @@ MY Stroke 是面向 After Effects 2023（23.x）及以上版本的 Windows x64 �
 
 ## GPU 和多帧渲染
 
-在「文件 → 项目设置 → 视频渲染和效果」中选择 Mercury GPU 加速（CUDA）。CUDA 版通过 AE 的 32 位浮点 GPU 渲染接口在 Windows 的 NVIDIA 显卡上执行描边。选择软件渲染，或 AE 提供其他 GPU 后端时，描边使用 CPU。安装已编译的插件时使用现有 NVIDIA 驱动即可。[Adobe GPU 设置说明](https://helpx.adobe.com/in/after-effects/desktop/get-started/technical-requirements/basics-gpu-after-effects.html)
+在「文件 → 项目设置 → 视频渲染和效果」中选择 Mercury GPU 加速（CUDA）。CUDA 版通过 AE 的 32 位浮点 GPU 渲染接口在 Windows 的 NVIDIA 显卡上执行 0–100% 圆角程度的描边。低于 100% 时由 CPU 追踪 Alpha 轮廓并准备接合几何，CUDA 绘制并合成描边。选择软件渲染或 AE 提供其他 GPU 后端时使用 CPU。安装已编译的插件时使用现有 NVIDIA 驱动即可。[Adobe GPU 设置说明](https://helpx.adobe.com/in/after-effects/desktop/get-started/technical-requirements/basics-gpu-after-effects.html)
 
-在「编辑 → 首选项 → 内存与性能」中启用多帧渲染，可让 AE 同时处理不同帧。每次渲染使用独立工作区。CUDA 距离场分块计算，每次渲染的临时距离场缓冲最多 32 MiB，另由 AE 管理源图、纹理和输出图像显存。[Adobe 多帧渲染说明](https://helpx.adobe.com/mena_en/after-effects/desktop/render-and-export/multi-frame-rendering/multi-frame-rendering.html)
+在「编辑 → 首选项 → 内存与性能」中启用多帧渲染，可让 AE 同时处理不同帧。每帧使用独立工作区。CUDA 距离场分块计算，每帧临时距离场缓冲最多 32 MiB。低于 100% 的圆角另需 Alpha 平面和接合数据的临时缓冲。[Adobe 多帧渲染说明](https://helpx.adobe.com/mena_en/after-effects/desktop/render-and-export/multi-frame-rendering/multi-frame-rendering.html)
 
 ## 极端缩放下保持清晰描边
 
@@ -37,13 +37,15 @@ MY Stroke 是面向 After Effects 2023（23.x）及以上版本的 Windows x64 �
 | 描边颜色 | 白色 | 在纯色模式下显示。 |
 | 渐变设置 | 白色到黑色 | 距离渐变显示开始颜色和结束颜色。梯度渐变另外显示开始点、结束点及各自的不透明度。 |
 | 图层属性 | 重复拼贴 | 图层模式下显示纹理图层、偏移、旋转、缩放和拼贴模式。 |
-| 方角 | 关闭 | 开启后使用方形扩展。 |
+| 圆角程度 | 100% | 0% 沿相邻轮廓边的外侧平行线延伸至交点，矩形上呈方角。100% 为圆角。极锐角达到延伸上限时会截平，描边两侧保持与轮廓边平行。中间值逐渐收短并圆化尖端。 |
 | Alpha 阈值 | 128.0 | 控制哪些像素参与确定轮廓，数值范围 0–255，影响所有项目色深。 |
 | 锐化源 Alpha 边缘 | 关闭 | 将源 Alpha 阈值附近的宽过渡缩短到约一个输出像素。适用于被放大的硬边素材，使用柔边或半透明轮廓时可关闭。 |
 | 视觉粗细 | 关闭 | 在普通 2D 图层的变换前补偿图层及父级缩放。 |
 | 缩放后描边 | 手动转换 | 将当前效果所在的图层转换为按合成像素描边。 |
 
 本插件随效果堆栈渲染，输入轮廓来自当前效果之前的图像。直接补偿以两个图层轴的缩放为依据，缩放低于 5% 时按 5% 计算。文字和形状通常在应用效果前完成变换。3D 图层和开启折叠变换的图层沿 AE 提供的输入像素渲染。
+
+打开使用旧「方角」开关的工程时，效果保留旧开关及其关键帧的渲染结果。首次调整「圆角程度」后使用滑块设置。
 
 ### 设置渐变方向
 
