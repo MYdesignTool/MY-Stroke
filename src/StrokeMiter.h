@@ -1,9 +1,12 @@
 #pragma once
 
+#include "StrokeCoverage.h"
+
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <vector>
 
 namespace stroke::miter {
@@ -37,6 +40,15 @@ struct Join {
     double tangentX;
     Point firstNormal;
     Point lastNormal;
+    std::int64_t sourceX;
+    std::int64_t sourceY;
+};
+
+struct Fillet {
+    Point vertex;
+    Point axis;
+    double cosine;
+    double maxOffset;
     std::int64_t sourceX;
     std::int64_t sourceY;
 };
@@ -84,6 +96,15 @@ struct Sample {
 inline bool Inside(double alpha, double threshold)
 {
     return alpha > 0.0 && alpha >= threshold;
+}
+
+// Each byte represents one cell. Load unaligned neighbor columns without
+// aliasing the byte buffer or requiring a particular SIMD instruction set.
+inline std::uint64_t LoadCells(const std::uint8_t* cells)
+{
+    std::uint64_t block;
+    std::memcpy(&block, cells, sizeof(block));
+    return block;
 }
 
 template<class ReadAlpha>
@@ -263,13 +284,82 @@ inline void AddJoin(const Sample& sample, const Line& before, const Line& after,
                       a, b, sample.sourceX, sample.sourceY});
 }
 
+// Fit circular arcs only at inward turns. Each adjacent straight edge
+// supplies a finite tangent length, shared with the corner at its other end.
+// This limits the radius on narrow holes and keeps nearby arcs from crossing.
+inline void FindFillets(const std::vector<Sample>& loop, const std::vector<std::size_t>& vertices,
+                        const std::vector<Line>& lines, double scaleX, double scaleY,
+                        std::vector<Fillet>& output)
+{
+    const auto count = vertices.size();
+    const auto physical = [&](Point p) { return Point{p.x * scaleX, p.y * scaleY}; };
+    const auto turn = [](Point a, Point b) {
+        const auto cross = Cross(a, b);
+        const auto dot = Dot(a, b);
+        return cross < 0.0 && dot > -1.0 ? -cross / (1.0 + dot) : 0.0;
+    };
+    for (std::size_t i = 0; i < count; ++i) {
+        const auto previous = (i + count - 1) % count;
+        const auto& before = lines[previous];
+        if (Cross(before.direction, lines[i].direction) >= 0.0) {
+            continue;
+        }
+        const auto& sample = loop[vertices[i]];
+        const auto first = Unit(physical(before.direction));
+        const auto firstSpan = sample.position - loop[vertices[previous]].position;
+        if (Dot(firstSpan, firstSpan) < 6.25) {
+            continue;
+        }
+        // A threshold crossing can leave a short diagonal across a sharp
+        // corner. Reconnect the two supporting lines across that cap.
+        auto last = i;
+        auto next = (i + 1) % count;
+        while (last != previous && next != previous) {
+            const auto span = loop[vertices[next]].position - sample.position;
+            if (Dot(span, span) >= 6.25 || Cross(lines[last].direction, lines[next].direction) >= 0.0) {
+                break;
+            }
+            last = next;
+            next = (next + 1) % count;
+        }
+        const auto& after = lines[last];
+        const auto second = Unit(physical(after.direction));
+        const auto tangent = turn(first, second);
+        // Reject the shallow turns introduced by fitting a smooth curve.
+        if (tangent < 0.2 || !std::isfinite(tangent)) {
+            continue;
+        }
+        Point vertex{};
+        if (!Intersection(before, after, vertex)) {
+            continue;
+        }
+        const auto shift = vertex - sample.position;
+        if (Dot(shift, shift) > 16.0) {
+            continue;
+        }
+        const auto lengthA = Dot(physical(vertex - loop[vertices[previous]].position), first);
+        const auto lengthB = Dot(physical(loop[vertices[next]].position - vertex), second);
+        const auto previousDir = Unit(physical(lines[(previous + count - 1) % count].direction));
+        const auto nextDir = Unit(physical(lines[next].direction));
+        const auto limit = std::min(lengthA / (tangent + turn(previousDir, first)),
+                                    lengthB / (tangent + turn(second, nextDir)));
+        if (limit > 0.0) {
+            const Point sum{first.y + second.y, -first.x - second.x};
+            const auto length = std::hypot(sum.x, sum.y);
+            output.push_back({physical(vertex), sum * (1.0 / length), length * 0.5, limit,
+                              sample.sourceX, sample.sourceY});
+        }
+    }
+}
+
 }  // namespace detail
 
 // Samples are at pixel centers. Return convex joins for the actual alpha contours, including
 // the inward-facing solid corners at holes. The alpha callback need only cover these bounds.
 template<class ReadAlpha>
 std::vector<Join> FindJoins(std::int64_t left, std::int64_t top, std::int64_t right, std::int64_t bottom,
-                            double scaleX, double scaleY, double threshold, double recoveryLimit, ReadAlpha readAlpha)
+                            double scaleX, double scaleY, double threshold, double recoveryLimit, ReadAlpha readAlpha,
+                            std::vector<Fillet>* fillets = nullptr, bool convex = true)
 {
     using namespace detail;
     std::vector<Join> joins;
@@ -279,36 +369,54 @@ std::vector<Join> FindJoins(std::int64_t left, std::int64_t top, std::int64_t ri
     const auto cols = static_cast<std::size_t>(right - left + 1);
     const auto rows = static_cast<std::size_t>(bottom - top + 1);
     const auto alpha = [&](std::int64_t x, std::int64_t y) {
-        return x >= left && x < right && y >= top && y < bottom ? readAlpha(x, y) : 0.0;
+        return x >= left && x < right && y >= top && y < bottom ? coverage::Unit(readAlpha(x, y)) : 0.0;
     };
-    std::vector<std::uint8_t> cells(cols * rows);
-    std::vector<double> previous(cols + 1, 0.0);
-    std::vector<double> current(cols + 1, 0.0);
+    constexpr std::size_t blockSize = sizeof(std::uint64_t);
+    const auto stride = (cols + blockSize - 1) / blockSize * blockSize;
+    std::vector<std::uint8_t> cells(stride * rows);
+    std::vector<std::uint8_t> previous(stride + 1);
+    std::vector<std::uint8_t> current(stride + 1);
     for (std::size_t row = 0; row < rows; ++row) {
+        const auto y = top + static_cast<std::int64_t>(row);
         if (row + 1 < rows) {
-            const auto y = top + static_cast<std::int64_t>(row);
+            // The threshold is in [0,1]. Classify once per source sample,
+            // reserving normalized alpha reads for saddles and contour edges.
             for (std::size_t column = 1; column < cols; ++column) {
-                current[column] = alpha(left + static_cast<std::int64_t>(column) - 1, y);
+                current[column] = Inside(readAlpha(left + static_cast<std::int64_t>(column) - 1, y), threshold);
             }
         } else {
-            std::fill(current.begin(), current.end(), 0.0);
+            std::fill(current.begin(), current.end(), std::uint8_t{});
         }
-        for (std::size_t column = 0; column < cols; ++column) {
-            const auto a = previous[column];
-            const auto b = previous[column + 1];
-            const auto c = current[column + 1];
-            const auto d = current[column];
-            const auto mask = (Inside(a, threshold) ? 1 : 0) | (Inside(b, threshold) ? 2 : 0) |
-                              (Inside(c, threshold) ? 4 : 0) | (Inside(d, threshold) ? 8 : 0);
-            auto encoded = mask;
-            if (mask == 5 || mask == 10) {
-                // A bilinear saddle connects the diagonal above its level, not merely at its center.
-                const auto saddle = (a - threshold) * (c - threshold) - (b - threshold) * (d - threshold);
-                if (mask == 5 ? saddle > 0.0 : saddle < 0.0) {
-                    encoded |= 16;
+        for (std::size_t column = 0; column < cols; column += blockSize) {
+            const auto a = LoadCells(previous.data() + column);
+            const auto b = LoadCells(previous.data() + column + 1);
+            const auto c = LoadCells(current.data() + column + 1);
+            const auto d = LoadCells(current.data() + column);
+            // Each input lane contains either 0 or 1. Uniform blocks have
+            // no contour and can be skipped entirely in both passes.
+            const auto crossings = (a ^ b) | (a ^ d) | (c ^ d);
+            if (!crossings) {
+                continue;
+            }
+            auto* block = cells.data() + row * stride + column;
+            const auto masks = a | (b << 1) | (c << 2) | (d << 3);
+            std::memcpy(block, &masks, sizeof(masks));
+            const auto saddles = (a ^ b) & (a ^ d) & (c ^ d);
+            if (saddles) {
+                for (std::size_t offset = 0; offset < blockSize; ++offset) {
+                    auto& mask = block[offset];
+                    if (mask != 5 && mask != 10) {
+                        continue;
+                    }
+                    // A bilinear saddle connects the diagonal above its level.
+                    const auto x = left + static_cast<std::int64_t>(column + offset);
+                    const auto saddle = (alpha(x - 1, y - 1) - threshold) * (alpha(x, y) - threshold)
+                                      - (alpha(x, y - 1) - threshold) * (alpha(x - 1, y) - threshold);
+                    if (mask == 5 ? saddle > 0.0 : saddle < 0.0) {
+                        mask |= 16;
+                    }
                 }
             }
-            cells[row * cols + column] = static_cast<std::uint8_t>(encoded);
         }
         previous.swap(current);
     }
@@ -320,6 +428,10 @@ std::vector<Join> FindJoins(std::int64_t left, std::int64_t top, std::int64_t ri
     std::vector<Line> lines;
     std::vector<bool> joined;
     for (std::size_t start = 0; start < cells.size(); ++start) {
+        if (start % blockSize == 0 && !LoadCells(cells.data() + start)) {
+            start += blockSize - 1;
+            continue;
+        }
         const auto* entrance = Edges(cells[start]);
         for (int first = 0; first < 2 && entrance[first].from >= 0; ++first) {
             if (cells[start] & (32 << first)) {
@@ -331,8 +443,8 @@ std::vector<Join> FindJoins(std::int64_t left, std::int64_t top, std::int64_t ri
             do {
                 auto& cell = cells[index];
                 const auto crossing = Edges(cell)[edge];
-                const auto x = static_cast<std::int64_t>(index % cols);
-                const auto y = static_cast<std::int64_t>(index / cols);
+                const auto x = static_cast<std::int64_t>(index % stride);
+                const auto y = static_cast<std::int64_t>(index / stride);
                 loop.push_back(EdgeSample(left + x - 1, top + y - 1, crossing.from, threshold, alpha));
                 cell = static_cast<std::uint8_t>(cell | (32 << edge));
                 const auto nextX = x + nextColumn[crossing.to];
@@ -341,7 +453,7 @@ std::vector<Join> FindJoins(std::int64_t left, std::int64_t top, std::int64_t ri
                     nextY < 0 || nextY >= static_cast<std::int64_t>(rows)) {
                     break;
                 }
-                index = static_cast<std::size_t>(nextY) * cols + static_cast<std::size_t>(nextX);
+                index = static_cast<std::size_t>(nextY) * stride + static_cast<std::size_t>(nextX);
                 const auto* exits = Edges(cells[index]);
                 const auto opposite = (crossing.to + 2) % 4;
                 edge = exits[0].from == opposite ? 0 : (exits[1].from == opposite ? 1 : -1);
@@ -360,6 +472,12 @@ std::vector<Join> FindJoins(std::int64_t left, std::int64_t top, std::int64_t ri
                 lines.push_back(FitEdge(loop, vertices[i - 1], vertices[i]));
             }
             lines.push_back(FitEdge(loop, vertices.back(), loop.size() - 1));
+            if (fillets) {
+                FindFillets(loop, vertices, lines, scaleX, scaleY, *fillets);
+            }
+            if (!convex) {
+                continue;
+            }
             const auto count = vertices.size();
             joined.assign(count, false);
             // Reconnect the long sides of a narrow needle across the subpixel

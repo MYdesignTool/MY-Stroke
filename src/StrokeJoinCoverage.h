@@ -30,13 +30,32 @@ struct JoinCoverage {
     int top;
     int right;
     int bottom;
+    // For a concave join the center and radius describe the tangent circle
+    // at unit stroke width. This denominator is its center² minus radius².
+    double filletDenominator;
+
+    MY_STROKE_JOIN_INLINE bool IsConcave() const { return filletDenominator > 0.0; }
 
     MY_STROKE_JOIN_INLINE double Distance(double absoluteX, double absoluteY) const
     {
         const auto x = absoluteX - vertexX;
         const auto y = absoluteY - vertexY;
         const auto along = x * axisX + y * axisY;
-        const auto across = coverage::Abs(x * axisY - y * axisX);
+        const auto lateral = x * axisY - y * axisX;
+        const auto across = coverage::Abs(lateral);
+        if (IsConcave()) {
+            // Invert |center * d - point| = radius * d on the near side
+            // of the circle. Its distance meets the original edges
+            // tangentially and also drives the distance gradient.
+            const auto mid = centerAcross * along / (center - radius * normalX);
+            if (along <= 0.0 || coverage::Abs(lateral - mid) > along * capSlope) {
+                return 1.0e30;
+            }
+            const auto cross = center * lateral - centerAcross * along;
+            const auto discriminant = radius * radius * (along * along + lateral * lateral) - cross * cross;
+            return (center * along + centerAcross * lateral +
+                    coverage::Sqrt(coverage::Max(0.0, discriminant))) / filletDenominator;
+        }
         const auto squaredLength = x * x + y * y;
         if (along <= 0.0 || along * along <= normalX * normalX * squaredLength) {
             return coverage::Sqrt(squaredLength);
@@ -86,7 +105,7 @@ struct JoinCoverage {
     }
 };
 
-static_assert(sizeof(JoinCoverage) == 112 && alignof(JoinCoverage) == 8);
+static_assert(sizeof(JoinCoverage) == 120 && alignof(JoinCoverage) == 8);
 #if !defined(__CUDACC__) && !defined(__CUDACC_RTC__)
 static_assert(std::is_standard_layout_v<JoinCoverage> && std::is_trivial_v<JoinCoverage>);
 #endif

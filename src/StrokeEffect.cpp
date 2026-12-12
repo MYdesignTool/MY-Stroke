@@ -56,6 +56,7 @@ enum ParamIndex {
     TextureTilingMode,
     TextureGroupEnd,
     CornerRoundness,
+    ConcaveRoundness,
     AlphaThreshold,
     SharpenAlpha,
     VisualWidth,
@@ -97,6 +98,7 @@ enum ParamId {
     GradientReferenceFirstId = 26,
     CornerRoundnessId = 35,
     UseLegacyCornersId = 36,
+    ConcaveRoundnessId = 37,
 };
 
 constexpr A_long kInputCheckout = 0;
@@ -149,6 +151,7 @@ struct UiLabels {
     UiLabel end{"End Color", L"结束颜色"};
     UiLabel endOpacity{"End Opacity", L"结束不透明度"};
     UiLabel cornerRoundness{"Corner Roundness", L"圆角程度"};
+    UiLabel concaveRoundness{"Concave Roundness", L"凹角圆滑度"};
     UiLabel visualWidth{"Visual Width", L"视觉粗细"};
     UiLabel keepVisualWidth{"Keep Visual Width", L"保持视觉粗细"};
     UiLabel sharpenAlpha{"Sharpen Source Alpha", L"锐化源 Alpha 边缘"};
@@ -179,7 +182,7 @@ const UiLabels& Labels()
     return labels;
 }
 
-static_assert(STROKE_VERSION == PF_VERSION(1, 7, 4, PF_Stage_RELEASE, 1));
+static_assert(STROKE_VERSION == PF_VERSION(1, 8, 0, PF_Stage_RELEASE, 1));
 static_assert(STROKE_OUT_FLAGS == (PF_OutFlag_DEEP_COLOR_AWARE | PF_OutFlag_I_EXPAND_BUFFER |
                                    PF_OutFlag_SEND_UPDATE_PARAMS_UI | PF_OutFlag_I_DO_DIALOG));
 static_assert(STROKE_OUT_FLAGS2 ==
@@ -276,6 +279,8 @@ PF_Err ParamsSetup(PF_InData* in_data, PF_OutData* out_data)
     PF_ADD_FLOAT_SLIDERX(text.cornerRoundness.Get(), 0, 100, 0, 100, 100,
                          PF_Precision_TENTHS, PF_ValueDisplayFlag_PERCENT, PF_ParamFlag_SUPERVISE,
                          CornerRoundnessId);
+    PF_ADD_FLOAT_SLIDERX(text.concaveRoundness.Get(), 0, 100, 0, 100, 0,
+                         PF_Precision_TENTHS, PF_ValueDisplayFlag_PERCENT, 0, ConcaveRoundnessId);
     PF_ADD_FLOAT_SLIDERX(text.threshold.Get(), 0, 255, 0, 255, 128,
                          PF_Precision_TENTHS, 0, 0, AlphaThresholdId);
     PF_ADD_CHECKBOXX(text.sharpenAlpha.Get(), FALSE, 0, SharpenAlphaId);
@@ -431,6 +436,9 @@ void ReadCornerSettings(PF_ParamDef* const params[], stroke::Settings& settings)
     const auto roundness = params[CornerRoundness]->u.fs_d.value;
     settings.cornerRoundness = std::isfinite(roundness)
         ? static_cast<float>(std::clamp(roundness, 0.0, 100.0) * 0.01) : 1.0f;
+    const auto concave = params[ConcaveRoundness]->u.fs_d.value;
+    settings.concaveRoundness = std::isfinite(concave)
+        ? static_cast<float>(std::clamp(concave, 0.0, 100.0) * 0.01) : 0.0f;
     settings.contourCorners = !params[UseLegacyCorners]->u.bd.value;
     if (!settings.contourCorners) {
         settings.cornerRoundness = params[LegacySquareCorners]->u.bd.value ? 0.0f : 1.0f;
@@ -585,7 +593,8 @@ PF_Err PreRender(PF_InData* in_data, PF_PreRenderExtra* extra)
     constexpr ParamIndex renderParams[] = {
         Mode, Width, SolidColor, AlphaThreshold, Feather, Opacity,
         GradientStartPoint, GradientStart, GradientStartOpacity, GradientEndPoint, GradientEnd,
-        GradientEndOpacity, CornerRoundness, VisualWidth, SharpenAlpha, LegacySquareCorners, UseLegacyCorners,
+        GradientEndOpacity, CornerRoundness, ConcaveRoundness, VisualWidth, SharpenAlpha,
+        LegacySquareCorners, UseLegacyCorners,
     };
     std::array<PF_ParamDef, ParamCount> values{};
     std::array<PF_ParamDef*, ParamCount> params{};
@@ -663,14 +672,13 @@ PF_Err PreRender(PF_InData* in_data, PF_PreRenderExtra* extra)
         }
     }
 
-    const int padX = stroke::Padding(settings, settings.pixelSizeX);
-    const int padY = stroke::Padding(settings, settings.pixelSizeY);
     PF_RenderRequest request = extra->input->output_request;
-    request.rect = Expanded(request.rect, padX, padY);
-    const bool traceCorners = stroke::UsesContourCorners(settings);
-    if (traceCorners) {
+    if (stroke::UsesContourCorners(settings) || stroke::UsesConcaveCorners(settings)) {
         // Join detection needs whole contours even for small or tiled output requests.
         request.rect = {-PF_MAX_WORLD_WIDTH, -PF_MAX_WORLD_HEIGHT, PF_MAX_WORLD_WIDTH, PF_MAX_WORLD_HEIGHT};
+    } else {
+        request.rect = Expanded(request.rect, stroke::Padding(settings, settings.pixelSizeX),
+                                stroke::Padding(settings, settings.pixelSizeY));
     }
     request.channel_mask |= PF_ChannelMask_ARGB;
     request.field = PF_Field_FRAME;
@@ -683,12 +691,21 @@ PF_Err PreRender(PF_InData* in_data, PF_PreRenderExtra* extra)
         return err;
     }
     auto& output = *extra->output;
-    const auto expandedResult = Expanded(input.result_rect, padX, padY);
     const auto& inputBounds = input.max_result_rect;
     const auto& available = input.result_rect;
     const bool hasAllInput = HasArea(inputBounds) &&
                              available.left <= inputBounds.left && available.top <= inputBounds.top &&
                              available.right >= inputBounds.right && available.bottom >= inputBounds.bottom;
+    if (hasAllInput && input.solid && stroke::CanUseOpaqueRectangle(
+            settings, available.right - available.left, available.bottom - available.top)) {
+        // A solid rectangle cannot have an acute miter. Avoid asking AE for
+        // its much larger overscan before any output worlds are allocated.
+        settings.opaqueRectangle = true;
+        settings.contourCorners = false;
+    }
+    const int padX = stroke::Padding(settings, settings.pixelSizeX);
+    const int padY = stroke::Padding(settings, settings.pixelSizeY);
+    const auto expandedResult = Expanded(available, padX, padY);
     output.result_rect = Intersected(extra->input->output_request.rect, expandedResult);
     if ((padX || padY) && hasAllInput && HasArea(extra->input->output_request.rect)) {
         // Keep ordinary overscan for layer edges. The larger acute-tip envelope

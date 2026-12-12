@@ -161,7 +161,7 @@ __device__ void FindColumnSeeds(const Work& work, Index column, Index columns, d
     const auto bottom = static_cast<Coordinate>(work.output.bottom);
     const auto scaleX = PixelSize(work.settings.pixelSizeX);
     const auto scaleY = PixelSize(work.settings.pixelSizeY);
-    const auto reach = Positive(work.settings.width) + Positive(work.settings.feather) + scaleX;
+    const auto reach = Positive(work.settings.width) + work.concaveReach + Positive(work.settings.feather) + scaleX;
     const auto rows = SeedRows(work);
     const auto* nearest = Scratch(work.rowNearest);
     auto* envelopeRows = Scratch(work.envelopeRows);
@@ -288,6 +288,7 @@ struct CornerPixel {
     float distance{};
     Coordinate sourceX{};
     Coordinate sourceY{};
+    bool concave{};
 };
 
 __device__ CornerPixel JoinAt(const Work& work, Coordinate x, Coordinate y,
@@ -314,16 +315,32 @@ __device__ CornerPixel JoinAt(const Work& work, Coordinate x, Coordinate y,
         const auto alpha = static_cast<float>(patch.PixelCoverage(sampleX, sampleY, scaleX, scaleY,
                                                                    width, feather, distance));
         if (alpha > 0.0f && (alpha > winner.alpha || (alpha == winner.alpha && distance < winner.distance))) {
-            winner = {alpha, static_cast<float>(distance), patch.sourceX, patch.sourceY};
+            winner = {alpha, static_cast<float>(distance), patch.sourceX, patch.sourceY, patch.IsConcave()};
         }
     }
     return winner;
 }
 
-template<CornerProfile Profile, bool TraceCorners = false>
+// Isolate the texture sampler so its callback never takes the address of
+// the kernel's Work argument. Otherwise NVRTC copies all of Work to local
+// memory for every pixel, even in non-textured fills.
+__device__ __noinline__ stroke::TextureSample SampleTexture(Image image, stroke::TextureMapping mapping,
+                                                           Coordinate x, Coordinate y)
+{
+    return stroke::texture::Sample(mapping, static_cast<double>(x), static_cast<double>(y),
+        [&](int u, int v) -> stroke::TextureSample {
+            if (!Contains(image, u, v)) {
+                return {};
+            }
+            const auto texel = *PixelAt(image, u, v);
+            return {texel.red, texel.green, texel.blue, static_cast<float>(Unit(texel.alpha))};
+        });
+}
+
+template<CornerProfile Profile>
 __device__ Pixel CompositeStroke(const Work& work, Pixel pixel, Coordinate x, Coordinate y,
                                  Coordinate seedX, Coordinate seedY, double width, double opacity, double roundness,
-                                 bool hasSeed = true)
+                                 bool hasSeed, const CornerPixel& join)
 {
     const auto alpha = Unit(pixel.alpha);
     const auto& settings = work.settings;
@@ -333,7 +350,7 @@ __device__ Pixel CompositeStroke(const Work& work, Pixel pixel, Coordinate x, Co
     const auto distanceGradient = settings.fillMode == 2;
     double coverage = 0.0;
     double distance = width;
-    if (!TraceCorners || hasSeed) {
+    if (hasSeed) {
         coverage = stroke::coverage::ContouredStrokeCoverage<Profile>(
             static_cast<double>(x - seedX), static_cast<double>(y - seedY), scaleX, scaleY,
             width, feather, Unit(settings.alphaThreshold / 255.0), roundness,
@@ -347,16 +364,15 @@ __device__ Pixel CompositeStroke(const Work& work, Pixel pixel, Coordinate x, Co
                                              Max(0.0, dy - scaleY * 0.5), roundness);
         }
     }
-    if constexpr (TraceCorners) {
-        const auto join = JoinAt(work, x, y, scaleX, scaleY, width, feather);
-        if (join.alpha > 0.0f) {
-            if (join.alpha > coverage) {
+    if (join.alpha > 0.0f) {
+        if (join.alpha > coverage) {
+            if (!join.concave || !hasSeed) {
                 seedX = join.sourceX;
                 seedY = join.sourceY;
-                coverage = join.alpha;
             }
-            distance = Min(distance, static_cast<double>(join.distance));
+            coverage = join.alpha;
         }
+        distance = Min(distance, static_cast<double>(join.distance));
     }
     if (coverage <= 0.0) {
         return pixel;
@@ -373,15 +389,7 @@ __device__ Pixel CompositeStroke(const Work& work, Pixel pixel, Coordinate x, Co
     const bool textured = settings.fillMode == 5;
     stroke::TextureSample textureSample{};
     if (textured) {
-        textureSample = stroke::texture::Sample(work.textureMapping,
-            static_cast<double>(x), static_cast<double>(y),
-            [&](int u, int v) -> stroke::TextureSample {
-                if (!Contains(work.texture, u, v)) {
-                    return {};
-                }
-                const auto texel = *PixelAt(work.texture, u, v);
-                return {texel.red, texel.green, texel.blue, static_cast<float>(Unit(texel.alpha))};
-            });
+        textureSample = SampleTexture(work.texture, work.textureMapping, x, y);
         fillOpacity = textureSample.alpha;
     }
     const auto strokeAlpha = (1.0 - alpha) * opacity * coverage * fillOpacity;
@@ -420,30 +428,126 @@ __device__ Pixel RenderPixel(const Work& work, Coordinate x, Coordinate y, Index
     if (pixel.alpha >= 1.0f) {
         return pixel;
     }
-    const auto nearestRow = work.columnNearest != 0
-        ? Scratch(work.columnNearest)[Offset(row, column, columns)] : -1;
-    const auto hasSeed = nearestRow >= 0;
-    if (!hasSeed && (work.traceCorners == 0 || work.joinPatches == 0)) {
-        return pixel;
-    }
-    const auto nearestColumn = hasSeed ? Scratch(work.rowNearest)[Offset(nearestRow, column, columns)] : -1;
-    const auto seedX = static_cast<Coordinate>(work.source.originX) + nearestColumn;
-    const auto seedY = static_cast<Coordinate>(work.seeds.top) + nearestRow;
     const auto roundness = Unit(work.settings.cornerRoundness);
-    if (work.traceCorners != 0) {
-        return CompositeStroke<CornerProfile::Round, true>(work, pixel, x, y, seedX, seedY, width, opacity,
-                                                           roundness, hasSeed);
+    Coordinate seedX, seedY;
+    bool hasSeed = true;
+    CornerPixel join{};
+    if (work.rectangular) {
+        seedX = Clamp<Coordinate>(x, work.seeds.left, work.seeds.right - 1);
+        const auto scaleX = PixelSize(work.settings.pixelSizeX);
+        const auto horizontal = fabs(static_cast<double>(x - seedX)) * scaleX;
+        if (horizontal >= width + Positive(work.settings.feather) + scaleX) {
+            return pixel;
+        }
+        // All rows offer the same horizontal seed. Preserve the EDT's
+        // earliest-row tie break for square and partially rounded corners.
+        seedY = stroke::coverage::RectangleSeedY(y, work.seeds.top, work.seeds.bottom,
+                                                 horizontal, PixelSize(work.settings.pixelSizeY), roundness);
+        if (y < seedY - work.padY || y > seedY + work.padY) {
+            return pixel;
+        }
+    } else {
+        const auto nearestRow = work.columnNearest != 0
+            ? Scratch(work.columnNearest)[Offset(row, column, columns)] : -1;
+        hasSeed = nearestRow >= 0;
+        if (!hasSeed && !work.joinPatches) {
+            return pixel;
+        }
+        const auto nearestColumn = hasSeed ? Scratch(work.rowNearest)[Offset(nearestRow, column, columns)] : -1;
+        seedX = static_cast<Coordinate>(work.source.originX) + nearestColumn;
+        seedY = static_cast<Coordinate>(work.seeds.top) + nearestRow;
+        // Concave-only patches can augment any base profile, including the
+        // axial square profile, and can cover pixels beyond the seed band.
+        if (work.joinPatches) {
+            join = JoinAt(work, x, y, PixelSize(work.settings.pixelSizeX), PixelSize(work.settings.pixelSizeY),
+                          width, Positive(work.settings.feather));
+        }
+    }
+    if (work.traceCorners || roundness == 1.0) {
+        return CompositeStroke<CornerProfile::Round>(work, pixel, x, y, seedX, seedY, width, opacity,
+                                                     roundness, hasSeed, join);
     }
     if (roundness == 0.0) {
-        return CompositeStroke<CornerProfile::Square>(work, pixel, x, y, seedX, seedY, width, opacity, roundness);
+        return CompositeStroke<CornerProfile::Square>(work, pixel, x, y, seedX, seedY, width, opacity,
+                                                      roundness, hasSeed, join);
     }
-    if (roundness == 1.0) {
-        return CompositeStroke<CornerProfile::Round>(work, pixel, x, y, seedX, seedY, width, opacity, roundness);
+    return CompositeStroke<CornerProfile::RoundedSquare>(work, pixel, x, y, seedX, seedY, width, opacity,
+                                                         roundness, hasSeed, join);
+}
+
+// Reduce each row to nonzero bounds and a count of exactly opaque pixels.
+// Hidden RGB outside these bounds is still preserved by StrokeCompose.
+template<bool IncludeGap>
+__device__ void AnalyzeRows(const Work& work)
+{
+    using stroke::cuda::AlphaGap;
+    using stroke::cuda::AlphaSpan;
+    using stroke::cuda::alphaRowThreads;
+    __shared__ AlphaSpan runs[alphaRowThreads];
+    __shared__ AlphaGap gaps[alphaRowThreads];
+    const auto lane = static_cast<Index>(threadIdx.x);
+    const auto row = static_cast<Index>(blockIdx.y);
+    const auto y = static_cast<Coordinate>(work.source.originY) + row;
+    const auto* pixels = PixelAt(work.source, work.source.originX, y);
+    AlphaSpan run{work.source.width, 0, 0};
+    AlphaGap gap{work.source.width, 0};
+    for (Index x = lane; x < work.source.width; x += alphaRowThreads) {
+        const auto alpha = pixels[x].alpha;
+        if (alpha != 0.0f) {
+            run.left = Min(run.left, x);
+            run.right = x + 1;
+            run.opaquePixels += alpha == 1.0f;
+        }
+        if constexpr (IncludeGap) {
+            const auto previous = x > 0 && pixels[x - 1].alpha != 0.0f;
+            if (alpha != 0.0f && alpha != 1.0f) {
+                gap.firstEnd = -1;
+            } else if (!previous && alpha != 0.0f) {
+                gap.lastStart = x;
+            } else if (previous && alpha == 0.0f) {
+                gap.firstEnd = Min(gap.firstEnd, x);
+            }
+        }
     }
-    return CompositeStroke<CornerProfile::RoundedSquare>(work, pixel, x, y, seedX, seedY, width, opacity, roundness);
+    runs[lane] = run;
+    if constexpr (IncludeGap) {
+        gaps[lane] = gap;
+    }
+    for (Index stride = alphaRowThreads / 2; stride; stride /= 2) {
+        __syncthreads();
+        if (lane < stride) {
+            const auto other = runs[lane + stride];
+            run.left = Min(run.left, other.left);
+            run.right = Max(run.right, other.right);
+            run.opaquePixels += other.opaquePixels;
+            runs[lane] = run;
+            if constexpr (IncludeGap) {
+                gap.firstEnd = Min(gap.firstEnd, gaps[lane + stride].firstEnd);
+                gap.lastStart = Max(gap.lastStart, gaps[lane + stride].lastStart);
+                gaps[lane] = gap;
+            }
+        }
+    }
+    if (lane == 0) {
+        auto* rows = reinterpret_cast<AlphaSpan*>(work.joinAlpha);
+        rows[row] = run.right ? run : AlphaSpan{};
+        if constexpr (IncludeGap) {
+            reinterpret_cast<AlphaGap*>(rows + work.source.height)[row] = gap;
+        }
+    }
 }
 
 }  // namespace
+
+extern "C" __global__ void StrokeAnalyzeRows(Work work)
+{
+    AnalyzeRows<false>(work);
+}
+
+extern "C" __global__ void StrokeAnalyzeRuns(Work work)
+{
+    AnalyzeRows<true>(work);
+}
 
 extern "C" __global__ void StrokeExtractAlpha(Work work)
 {

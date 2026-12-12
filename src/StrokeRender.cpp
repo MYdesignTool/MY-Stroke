@@ -136,6 +136,51 @@ double SourceAlpha(const ConstImageView& source, const Rect& bounds, Coordinate 
     return Unit(ReadAlpha<Channel>(PixelAt<Channel>(source, x, y)));
 }
 
+// Accept only one complete rectangle of binary alpha. A partial edge, gap
+// or hole must use the same contour and nearest-seed logic as any other mask.
+template<typename Channel>
+Rect FindOpaqueRectangle(const ConstImageView& source, const Settings& settings)
+{
+    const auto bounds = Bounds(source);
+    if (bounds.Empty() || !CanUseOpaqueRectangle(settings, source.width, source.height)) {
+        return {};
+    }
+    if (settings.opaqueRectangle) {
+        return bounds;
+    }
+    Rect rect{};
+    for (auto y = bounds.top; y < bounds.bottom; ++y) {
+        auto x = bounds.left;
+        const auto skip = [&](double value) {
+            while (x < bounds.right && ReadAlpha<Channel>(PixelAt<Channel>(source, x, y)) == value) {
+                ++x;
+            }
+        };
+        skip(0.0);
+        if (x == bounds.right) {
+            continue;
+        }
+        const auto left = x;
+        skip(1.0);
+        if (x == left) {
+            return {};
+        }
+        if (rect.Empty()) {
+            rect = {left, y, x, y + 1};
+        } else if (rect.bottom == y && rect.left == left && rect.right == x) {
+            ++rect.bottom;
+        } else {
+            return {};
+        }
+        skip(0.0);
+        if (x != bounds.right) {
+            return {};
+        }
+    }
+    return CanUseOpaqueRectangle(settings, static_cast<int>(rect.right - rect.left),
+                                 static_cast<int>(rect.bottom - rect.top)) ? rect : Rect{};
+}
+
 double RampSlope(double before, double center, double after)
 {
     // A single discontinuity or the edge of a flat translucent region is not a ramp.
@@ -173,6 +218,7 @@ void SharpenSourceAlpha(const ConstImageView& source, const ImageView& destinati
 }
 
 struct RowSeeds {
+    Coordinate y;
     Coordinate cursor;
     int previous;
     int next;
@@ -227,13 +273,39 @@ struct CornerPixel {
     float distance{};
     Coordinate sourceX{};
     Coordinate sourceY{};
+    bool concave{};
+};
+
+struct CornerColumn {
+    Coordinate top;
+    Coordinate bottom;
+    std::size_t offset;
 };
 
 void RasterizeCorners(const std::vector<miter::JoinCoverage>& patches, const Rect& band,
-                      double scaleX, double scaleY, double width, double feather, std::vector<CornerPixel>& field)
+                      double scaleX, double scaleY, double width, double feather,
+                      std::vector<CornerColumn>& columns, std::vector<CornerPixel>& field)
 {
-    const auto height = static_cast<std::size_t>(band.bottom - band.top);
-    field.assign(static_cast<std::size_t>(band.right - band.left) * height, {});
+    // A long acute tip can require a large output world, with joins covering
+    // only a few columns. Clear and store just the affected vertical spans.
+    columns.assign(static_cast<std::size_t>(band.right - band.left), {band.bottom, band.top, 0});
+    for (const auto& patch : patches) {
+        const auto left = std::max<Coordinate>(band.left, patch.left);
+        const auto right = std::min<Coordinate>(band.right, patch.right);
+        for (auto x = left; x < right; ++x) {
+            auto& range = columns[x - band.left];
+            range.top = std::min(range.top, std::max<Coordinate>(band.top, patch.top));
+            range.bottom = std::max(range.bottom, std::min<Coordinate>(band.bottom, patch.bottom));
+        }
+    }
+    std::size_t count = 0;
+    for (auto& range : columns) {
+        range.offset = count;
+        if (range.top < range.bottom) {
+            count += static_cast<std::size_t>(range.bottom - range.top);
+        }
+    }
+    field.assign(count, {});
     for (const auto& patch : patches) {
         const auto left = std::max<Coordinate>(band.left, patch.left);
         const auto right = std::min<Coordinate>(band.right, patch.right);
@@ -241,15 +313,15 @@ void RasterizeCorners(const std::vector<miter::JoinCoverage>& patches, const Rec
         const auto bottom = std::min<Coordinate>(band.bottom, patch.bottom);
         for (auto x = left; x < right; ++x) {
             const auto sampleX = (static_cast<double>(x) + 0.5) * scaleX;
-            auto* column = field.data() + (x - band.left) * height;
+            const auto& range = columns[x - band.left];
             for (auto y = top; y < bottom; ++y) {
                 const auto sampleY = (static_cast<double>(y) + 0.5) * scaleY;
                 const auto distance = patch.Distance(sampleX, sampleY);
-                auto& corner = column[y - band.top];
+                auto& corner = field[range.offset + (y - range.top)];
                 const auto alpha = static_cast<float>(patch.PixelCoverage(sampleX, sampleY, scaleX, scaleY,
                                                                            width, feather, distance));
                 if (alpha > 0.0f && (alpha > corner.alpha || (alpha == corner.alpha && distance < corner.distance))) {
-                    corner = {alpha, static_cast<float>(distance), patch.sourceX, patch.sourceY};
+                    corner = {alpha, static_cast<float>(distance), patch.sourceX, patch.sourceY, patch.IsConcave()};
                 }
             }
         }
@@ -409,8 +481,10 @@ void CompositeStroke(const Settings& settings, const ConstImageView& source,
     }
     if (corner && corner->alpha > 0.0f) {
         if (corner->alpha > coverage) {
-            sampleX = corner->sourceX;
-            sampleY = corner->sourceY;
+            if (!corner->concave || !seed) {
+                sampleX = corner->sourceX;
+                sampleY = corner->sourceY;
+            }
             coverage = corner->alpha;
         }
         distance = std::min(distance, static_cast<double>(corner->distance));
@@ -463,8 +537,8 @@ void CompositeStroke(const Settings& settings, const ConstImageView& source,
 
 template<typename Channel, CornerProfile Profile>
 void Render(const ConstImageView& source, const ImageView& destination, const Settings& settings,
-            const ConstImageView& textureImage, double roundness,
-            const std::vector<miter::JoinCoverage>* patches = nullptr)
+            const ConstImageView& textureImage, double roundness, const Rect& rectangle,
+            const miter::PreparedJoins& joins)
 {
     const auto outputBounds = Bounds(destination);
     if (outputBounds.Empty()) {
@@ -479,56 +553,104 @@ void Render(const ConstImageView& source, const ImageView& destination, const Se
         return;
     }
     const auto threshold = Unit(settings.alphaThreshold / 255.0);
-    if (settings.sharpenSourceAlpha) {
+    if (settings.sharpenSourceAlpha && rectangle.Empty()) {
         SharpenSourceAlpha<Channel>(source, destination, sourceBounds, outputBounds, threshold);
     }
 
-    const auto padX = Padding(settings, settings.pixelSizeX);
-    const auto padY = Padding(settings, settings.pixelSizeY);
-    const auto seeds = Intersect(sourceBounds, Expand(outputBounds, padX, padY));
-    const auto output = Intersect(outputBounds, Expand(sourceBounds, padX, padY));
-    if (seeds.Empty() || output.Empty()) {
-        return;
-    }
-
-    const auto rows = static_cast<std::size_t>(seeds.bottom - seeds.top);
-    constexpr std::size_t maxScratchCells = 2 * 1024 * 1024;
-    const auto bandRows = patches && !patches->empty()
-        ? std::max(rows, static_cast<std::size_t>(output.bottom - output.top)) : rows;
-    const auto bandWidth = std::min(static_cast<std::size_t>(output.right - output.left),
-                                    std::max<std::size_t>(1, maxScratchCells / bandRows));
-    std::vector<RowSeeds> rowSeeds;
-    rowSeeds.reserve(rows);
-    bool hasSeed = false;
-    for (std::size_t row = 0; row < rows; ++row) {
-        const auto y = seeds.top + static_cast<Coordinate>(row);
-        auto cursor = seeds.left;
-        const auto first = NextSeed<Channel>(source, seeds.right, y, threshold, cursor);
-        const auto second = NextSeed<Channel>(source, seeds.right, y, threshold, cursor);
-        rowSeeds.push_back({cursor, first, second});
-        hasSeed = hasSeed || first >= 0;
-    }
-    if (!hasSeed) {
-        return;
-    }
-
-    // Source rows are scanned once, while each band reuses the same distance-field storage.
-    std::vector<int> nearest(bandWidth * rows);
     const auto scaleX = PixelSize(settings.pixelSizeX);
     const auto scaleY = PixelSize(settings.pixelSizeY);
     const auto feather = Positive(settings.feather);
     const GradientAxis gradient(settings);
+    auto extent = settings;
+    if (!rectangle.Empty()) {
+        extent.contourCorners = false;
+    }
+    const auto colorReach = joins.hasConcave && Profile == CornerProfile::Round &&
+                            settings.fillMode == FillMode::SourceColor ? ConcaveRadius(settings) : 0.0;
+    const auto padX = colorReach > 0.0 ? SamplePadding(extent, settings.pixelSizeX) : Padding(extent, settings.pixelSizeX);
+    const auto padY = colorReach > 0.0 ? SamplePadding(extent, settings.pixelSizeY) : Padding(extent, settings.pixelSizeY);
+    const auto& active = rectangle.Empty() ? sourceBounds : rectangle;
+    const auto seeds = Intersect(active, Expand(outputBounds, padX, padY));
+    const auto output = Intersect(outputBounds, Expand(active, padX, padY));
+    if (seeds.Empty() || output.Empty()) {
+        return;
+    }
+    if (!rectangle.Empty()) {
+        // The interior was copied above. Only the surrounding strips need
+        // compositing, and every nearest seed can be computed directly.
+        for (auto y = output.top; y < output.bottom; ++y) {
+            const auto draw = [&](Coordinate left, Coordinate right, bool uniform = false) {
+                for (auto x = left; x < right; ++x) {
+                    const auto seedX = std::clamp(x, seeds.left, seeds.right - 1);
+                    const auto horizontal = std::abs(static_cast<double>(x - seedX)) * scaleX;
+                    if (horizontal >= width + feather + scaleX) {
+                        continue;
+                    }
+                    const auto seedY = coverage::RectangleSeedY(y, seeds.top, seeds.bottom,
+                                                                horizontal, scaleY, roundness);
+                    if (y < seedY - padY || y > seedY + padY) {
+                        continue;
+                    }
+                    const Candidate seed{seedY, horizontal, static_cast<int>(seedX - source.originX), 0};
+                    auto* pixel = PixelAt<Channel>(destination, x, y);
+                    CompositeStroke<Channel, Profile>(settings, source, textureImage, pixel, &seed, nullptr, gradient, x, y,
+                        sourceBounds, threshold, scaleX, scaleY, width, feather, opacity, roundness);
+                    if (uniform) {
+                        // Zero coverage must preserve each transparent pixel's original RGB.
+                        if (ReadAlpha<Channel>(pixel) > 0.0) {
+                            const auto color = ReadPixel<Channel>(pixel);
+                            for (++x; x < right; ++x) {
+                                std::memcpy(PixelAt<Channel>(destination, x, y), color.data(), PixelBytes<Channel>);
+                            }
+                        }
+                        return;
+                    }
+                }
+            };
+            draw(output.left, std::min(output.right, rectangle.left));
+            if (y < rectangle.top || y >= rectangle.bottom) {
+                draw(std::max(output.left, rectangle.left), std::min(output.right, rectangle.right),
+                     settings.fillMode == FillMode::Solid || settings.fillMode == FillMode::DistanceGradient);
+            }
+            draw(std::max(output.left, rectangle.right), output.right);
+        }
+        return;
+    }
+
+    std::vector<RowSeeds> rowSeeds;
+    rowSeeds.reserve(static_cast<std::size_t>(seeds.bottom - seeds.top));
+    for (auto y = seeds.top; y < seeds.bottom; ++y) {
+        auto cursor = seeds.left;
+        const auto first = NextSeed<Channel>(source, seeds.right, y, threshold, cursor);
+        if (first >= 0) {
+            const auto second = NextSeed<Channel>(source, seeds.right, y, threshold, cursor);
+            rowSeeds.push_back({y, cursor, first, second});
+        }
+    }
+    if (rowSeeds.empty()) {
+        return;
+    }
+
+    // Source rows are scanned once, while each band reuses the same distance-field storage.
+    const auto rows = rowSeeds.size();
+    constexpr std::size_t maxScratchCells = 2 * 1024 * 1024;
+    const auto bandRows = !joins.patches.empty()
+        ? std::max(rows, static_cast<std::size_t>(output.bottom - output.top)) : rows;
+    const auto bandWidth = std::min(static_cast<std::size_t>(output.right - output.left),
+                                    std::max<std::size_t>(1, maxScratchCells / bandRows));
+    std::vector<int> nearest(bandWidth * rows);
     std::vector<Candidate> envelope;
+    std::vector<CornerColumn> ranges;
     std::vector<CornerPixel> field;
     envelope.reserve(rows);
     for (auto left = output.left; left < output.right; left += static_cast<Coordinate>(bandWidth)) {
         const auto right = std::min(left + static_cast<Coordinate>(bandWidth), output.right);
         const auto columns = static_cast<std::size_t>(right - left);
-        if (patches && !patches->empty()) {
-            RasterizeCorners(*patches, {left, output.top, right, output.bottom}, scaleX, scaleY, width, feather, field);
+        if (!joins.patches.empty()) {
+            RasterizeCorners(joins.patches, {left, output.top, right, output.bottom}, scaleX, scaleY, width, feather, ranges, field);
         }
         for (std::size_t row = 0; row < rows; ++row) {
-            FindRowSeeds<Channel>(source, seeds.right, seeds.top + static_cast<Coordinate>(row),
+            FindRowSeeds<Channel>(source, seeds.right, rowSeeds[row].y,
                                   threshold, rowSeeds[row], left, right, nearest.data() + row * columns);
         }
         for (std::size_t column = 0; column < columns; ++column) {
@@ -536,13 +658,10 @@ void Render(const ConstImageView& source, const ImageView& destination, const Se
             envelope.clear();
             for (std::size_t row = 0; row < rows; ++row) {
                 const auto seedColumn = nearest[row * columns + column];
-                if (seedColumn < 0) {
-                    continue;
-                }
                 const auto seedX = static_cast<Coordinate>(source.originX) + seedColumn;
-                const auto seedY = seeds.top + static_cast<Coordinate>(row);
+                const auto seedY = rowSeeds[row].y;
                 const auto horizontal = std::abs(static_cast<double>(x - seedX)) * scaleX;
-                const auto reach = width + feather + scaleX;
+                const auto reach = width + colorReach + feather + scaleX;
                 if (horizontal >= reach &&
                     (horizontal >= reach + 0.5 * (scaleX + scaleY) ||
                      !coverage::CanRefineHorizontalReach(x < seedX ? -1 : 1, [&](int dx, int dy) {
@@ -566,9 +685,8 @@ void Render(const ConstImageView& source, const ImageView& destination, const Se
                     envelope.push_back(candidate);
                 }
             }
-            if (!field.empty()) {
-                const auto height = static_cast<std::size_t>(output.bottom - output.top);
-                const auto* corner = field.data() + column * height;
+            if (!ranges.empty() && ranges[column].top < ranges[column].bottom) {
+                const auto& range = ranges[column];
                 std::size_t interval = 0;
                 for (auto y = output.top; y < output.bottom; ++y) {
                     while (interval + 1 < envelope.size() && envelope[interval + 1].start <= y) {
@@ -578,10 +696,11 @@ void Render(const ConstImageView& source, const ImageView& destination, const Se
                     if (seed && (y < seed->row - padY || y > seed->row + padY)) {
                         seed = nullptr;
                     }
-                    const auto& patch = corner[y - output.top];
-                    if (seed || patch.alpha > 0.0f) {
+                    const auto* patch = y >= range.top && y < range.bottom
+                        ? &field[range.offset + (y - range.top)] : nullptr;
+                    if (seed || (patch && patch->alpha > 0.0f)) {
                         CompositeStroke<Channel, Profile>(settings, source, textureImage,
-                            PixelAt<Channel>(destination, x, y), seed, &patch, gradient, x, y,
+                            PixelAt<Channel>(destination, x, y), seed, patch, gradient, x, y,
                             sourceBounds, threshold, scaleX, scaleY, width, feather, opacity, roundness);
                     }
                 }
@@ -609,24 +728,26 @@ void RenderFormat(const ConstImageView& source, const ImageView& destination, co
                   const ConstImageView& textureImage)
 {
     const auto roundness = Unit(settings.cornerRoundness);
-    if (UsesContourCorners(settings)) {
+    Rect rectangle{};
+    if (!Bounds(destination).Empty() && settings.width > 0 && settings.opacity > 0 &&
+        (settings.fillMode != FillMode::Texture || textureImage.data)) {
+        rectangle = FindOpaqueRectangle<Channel>(source, settings);
+    }
+    miter::PreparedJoins joins;
+    if (rectangle.Empty() && (UsesContourCorners(settings) || UsesConcaveCorners(settings))) {
         const auto input = Bounds(source);
         const auto output = Bounds(destination);
-        const auto joins = miter::PrepareJoins(input.left, input.top, input.right, input.bottom,
+        joins = miter::PrepareJoins(input.left, input.top, input.right, input.bottom,
             output.left, output.top, output.right, output.bottom, settings, [&](Coordinate x, Coordinate y) {
-                return SourceAlpha<Channel>(source, input, x, y);
+                return ReadAlpha<Channel>(PixelAt<Channel>(source, x, y));
             });
-        if (joins.traceCorners) {
-            Render<Channel, CornerProfile::Round>(source, destination, settings, textureImage, roundness, &joins.patches);
-            return;
-        }
     }
-    if (roundness == 0.0) {
-        Render<Channel, CornerProfile::Square>(source, destination, settings, textureImage, roundness);
-    } else if (roundness == 1.0) {
-        Render<Channel, CornerProfile::Round>(source, destination, settings, textureImage, roundness);
+    if (joins.traceCorners || roundness == 1.0) {
+        Render<Channel, CornerProfile::Round>(source, destination, settings, textureImage, roundness, rectangle, joins);
+    } else if (roundness == 0.0) {
+        Render<Channel, CornerProfile::Square>(source, destination, settings, textureImage, roundness, rectangle, joins);
     } else {
-        Render<Channel, CornerProfile::RoundedSquare>(source, destination, settings, textureImage, roundness);
+        Render<Channel, CornerProfile::RoundedSquare>(source, destination, settings, textureImage, roundness, rectangle, joins);
     }
 }
 
@@ -653,6 +774,20 @@ GradientProjection ProjectGradientAxis(const Settings& settings)
         }
     }
     return projection;
+}
+
+double ConcaveRadius(const Settings& settings)
+{
+    return Positive(settings.width) * Unit(Positive(settings.concaveRoundness));
+}
+
+int SamplePadding(const Settings& settings, float pixelSize)
+{
+    const auto reach = Positive(settings.width) + ConcaveRadius(settings) + Positive(settings.feather);
+    const auto guard = 1.5 * std::hypot(PixelSize(settings.pixelSizeX), PixelSize(settings.pixelSizeY));
+    const auto extra = std::ceil((reach + guard) / PixelSize(pixelSize));
+    return std::max(Padding(settings, pixelSize),
+                    static_cast<int>(std::min(extra, static_cast<double>(std::numeric_limits<int>::max()))));
 }
 
 int Padding(const Settings& settings, float pixelSize, bool extendedMiter)

@@ -11,6 +11,7 @@ namespace stroke::cuda {
 using DeviceAddress = unsigned long long;
 using Index = int;
 constexpr Index joinTileSize = 32;
+constexpr Index alphaRowThreads = 128;
 
 struct Image {
     DeviceAddress data;
@@ -27,6 +28,48 @@ struct Rect {
     Index right;
     Index bottom;
 };
+
+// Nonzero alpha bounds in source-local coordinates and count of alpha=1.
+struct AlphaSpan {
+    Index left;
+    Index right;
+    Index opaquePixels;
+};
+
+// Optional second half of the row summary for inner corners. [firstEnd,
+// lastStart) is empty for one run. A negative firstEnd marks nonbinary alpha.
+struct AlphaGap {
+    Index firstEnd;
+    Index lastStart;
+};
+
+#if !defined(__CUDACC_RTC__)
+inline Rect OpaqueBounds(const AlphaSpan* rows, Index height, Rect* occupied = nullptr)
+{
+    Rect rect{};
+    long long opaquePixels = 0;
+    for (Index y = 0; y < height; ++y) {
+        const auto span = rows[y];
+        if (span.right == 0) {
+            continue;
+        }
+        if (rect.bottom == 0) {
+            rect = {span.left, y, span.right, y + 1};
+        } else {
+            if (span.left < rect.left) rect.left = span.left;
+            if (span.right > rect.right) rect.right = span.right;
+            rect.bottom = y + 1;
+        }
+        opaquePixels += span.opaquePixels;
+    }
+    if (occupied) {
+        *occupied = rect;
+    }
+    // Equality excludes gaps, holes, fractional edges and out-of-range alpha.
+    const auto area = static_cast<long long>(rect.right - rect.left) * (rect.bottom - rect.top);
+    return opaquePixels == area ? rect : Rect{};
+}
+#endif
 
 struct Color {
     float red;
@@ -69,18 +112,20 @@ struct Work {
     Settings settings;
     TextureMapping textureMapping;
     Index padY;
+    Index rectangular;  // seeds is the full solid rectangle. No nearest-seed buffers.
     DeviceAddress joinAlpha;
     DeviceAddress joinPatches;
     DeviceAddress joinTileOffsets;
     DeviceAddress joinTileIndices;
     Index joinTilesX;
     Index traceCorners;
+    double concaveReach;
 };
 
 static_assert(sizeof(DeviceAddress) == 8 && sizeof(Index) == 4);
 static_assert(sizeof(Image) == 32 && sizeof(Rect) == 16 && sizeof(Settings) == 128);
 static_assert(sizeof(TextureMapping) == 104);
-static_assert(sizeof(Work) == 440 && alignof(Work) == 8);
+static_assert(sizeof(Work) == 448 && alignof(Work) == 8);
 #if !defined(__CUDACC_RTC__)
 static_assert(std::is_standard_layout_v<Work> && std::is_trivial_v<Work>);
 #endif

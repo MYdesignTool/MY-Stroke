@@ -95,6 +95,33 @@ MY_STROKE_COVERAGE_INLINE double EdgeDistance(double x, double y, double roundne
     }
 }
 
+// All rows of a binary rectangle have the same nearest column. Match the
+// envelope's earliest-row tie break on the flat part of the corner profile,
+// including when source-color extension can distinguish two tied seeds.
+MY_STROKE_COVERAGE_INLINE long long RectangleSeedY(long long y, long long top, long long bottom,
+                                                  double horizontal, double scaleY, double roundness)
+{
+    if (y <= top || horizontal == 0.0 || roundness == 1.0) {
+        return Clamp(y, top, bottom - 1);
+    }
+    const auto flat = (1.0 - roundness) * horizontal;
+    const auto offset = static_cast<long long>(Min(flat / scaleY, static_cast<double>(y - top)));
+    auto row = y - offset;
+    // Check the boundary after division using the same multiplication as the
+    // distance transform. An arc just outside the flat can also round to a tie.
+    if (offset * scaleY > flat) {
+        ++row;
+    }
+    if (row > top) {
+        const auto previous = (y - row + 1) * scaleY;
+        if (previous <= flat || (roundness > 0.0 &&
+            EdgeDistance<CornerProfile::RoundedSquare>(horizontal, previous, roundness) <= horizontal)) {
+            --row;
+        }
+    }
+    return Min(row, bottom - 1);
+}
+
 MY_STROKE_COVERAGE_INLINE double CircleHeight(double squaredRadius, double x)
 {
     return Sqrt(Max(0.0, squaredRadius - x * x));

@@ -117,6 +117,8 @@ struct Device {
     CudaFunction findColumns = nullptr;
     CudaFunction compose = nullptr;
     CudaFunction extractAlpha = nullptr;
+    CudaFunction analyzeRows = nullptr;
+    CudaFunction analyzeRuns = nullptr;
 };
 
 class Scratch {
@@ -231,51 +233,138 @@ CudaResult Launch(const Device& device, CudaFunction kernel, CudaStream stream, 
                                 stream, args, nullptr);
 }
 
+// The first and last opaque run suffice for many binary masks, including
+// holes. An extra island adds opaque pixels inside the gap, invalidating the
+// count. Any nonbinary sample also forces the original float-plane path.
+bool PrepareRunJoins(const cuda::Work& work, const Settings& settings, const cuda::AlphaSpan* rows,
+                     miter::PreparedJoins& joins)
+{
+    const auto* gaps = reinterpret_cast<const cuda::AlphaGap*>(rows + work.source.height);
+    for (int y = 0; y < work.source.height; ++y) {
+        const auto& gap = gaps[y];
+        const auto& row = rows[y];
+        if (gap.firstEnd < 0 ||
+            row.opaquePixels != row.right - row.left - std::max(0, gap.lastStart - gap.firstEnd)) {
+            return false;
+        }
+    }
+    const auto bounds = work.seeds;
+    const auto output = Bounds(work.destination);
+    joins = miter::PrepareJoins(bounds.left, bounds.top, bounds.right, bounds.bottom,
+        output.left, output.top, output.right, output.bottom, settings, [&](std::int64_t x, std::int64_t y) {
+            const auto u = x - work.source.originX;
+            const auto v = y - work.source.originY;
+            const auto& row = rows[v];
+            const auto& gap = gaps[v];
+            return u >= row.left && u < row.right && (u < gap.firstEnd || u >= gap.lastStart) ? 1.0f : 0.0f;
+        });
+    return true;
+}
+
 PF_Err PrepareGpuJoins(PF_InData* in, const PF_GPUDeviceSuite1& devices, A_u_long index, const Device& device,
                       CudaStream stream, cuda::Work& work, const Settings& settings, Scratch& joinMemory)
 {
-    if (!UsesContourCorners(settings) || !work.source.data ||
+    const auto source = Bounds(work.source);
+    const auto output = Bounds(work.destination);
+    work.seeds = source;
+    if (!work.source.data || !HasArea(source) || !HasArea(output) ||
+        settings.width <= 0 || settings.opacity <= 0 ||
         (settings.fillMode == FillMode::Texture && !work.texture.data)) {
         return PF_Err_NONE;
     }
-    const auto source = Bounds(work.source);
-    const auto output = Bounds(work.destination);
-    if (!HasArea(source) || !HasArea(output)) {
+    if (settings.opaqueRectangle) {
+        work.rectangular = 1;
+        return PF_Err_NONE;
+    }
+    // Round corners need no CPU trace. Reserve the extra stream sync for
+    // substantial frames, where it can remove a large distance transform.
+    const auto large = [](const cuda::Image& image) {
+        return static_cast<std::int64_t>(image.width) * image.height >= 1024 * 1024;
+    };
+    const auto concave = UsesConcaveCorners(settings);
+    const auto trace = UsesContourCorners(settings) || concave;
+    if (!trace && !(large(work.source) && large(work.destination))) {
         return PF_Err_NONE;
     }
 
-    // Keep source colors and the destination on the device. Only the compact
-    // alpha plane is needed to trace the same contour used by software rendering.
-    Scratch hostAlpha(devices, in->effect_ref, index, Scratch::Location::Host);
-    const auto alphaBytes = static_cast<std::size_t>(work.source.width) * work.source.height * sizeof(float);
-    if (const auto err = hostAlpha.Allocate(alphaBytes)) {
-        return err;
-    }
-    {
-        Scratch deviceAlpha(devices, in->effect_ref, index);
-        if (const auto err = deviceAlpha.Allocate(alphaBytes)) {
+    const auto readAlpha = [&](Scratch& host, std::size_t bytes, const cuda::Image& image, CudaFunction kernel,
+                               int width, unsigned blockWidth, unsigned blockHeight) -> PF_Err {
+        if (const auto err = host.Allocate(bytes)) {
             return err;
         }
-        work.joinAlpha = deviceAlpha.Address();
-        auto result = Launch(device, device.extractAlpha, stream, work, work.source.width, work.source.height, 16, 16);
+        Scratch deviceAlpha(devices, in->effect_ref, index);
+        if (const auto err = deviceAlpha.Allocate(bytes)) {
+            return err;
+        }
+        auto read = work;
+        read.source = image;
+        read.joinAlpha = deviceAlpha.Address();
+        auto result = Launch(device, kernel, stream, read, width, image.height, blockWidth, blockHeight);
         if (result == kSuccess) {
-            result = device.driver.download(hostAlpha.Data(), work.joinAlpha, alphaBytes, stream);
+            result = device.driver.download(host.Data(), read.joinAlpha, bytes, stream);
         }
         const auto sync = device.driver.synchronize(stream);
-        if (result != kSuccess || sync != kSuccess) {
-            return PF_Err_INTERNAL_STRUCT_DAMAGED;
+        return result == kSuccess && sync == kSuccess ? PF_Err_NONE : PF_Err_INTERNAL_STRUCT_DAMAGED;
+    };
+
+    // Shape layers can contain a hard rectangle inside a transparent canvas.
+    // Verify the entire mask on-device before skipping contour and distance passes.
+    miter::PreparedJoins joins;
+    bool tracedRuns = false;
+    if (CanUseOpaqueRectangle(settings, work.source.width, work.source.height)) {
+        Scratch rows(devices, in->effect_ref, index, Scratch::Location::Host);
+        const auto bytes = (sizeof(cuda::AlphaSpan) + (concave ? sizeof(cuda::AlphaGap) : 0)) * work.source.height;
+        constexpr auto threads = cuda::alphaRowThreads;
+        const auto kernel = concave ? device.analyzeRuns : device.analyzeRows;
+        if (const auto err = readAlpha(rows, bytes, work.source, kernel, threads, threads, 1)) {
+            return err;
         }
-        work.joinAlpha = 0;
+        cuda::Rect occupied{};
+        const auto* spans = static_cast<const cuda::AlphaSpan*>(rows.Data());
+        const auto rect = cuda::OpaqueBounds(spans, work.source.height, &occupied);
+        work.seeds = {Shift(source.left, occupied.left), Shift(source.top, occupied.top),
+                      Shift(source.left, occupied.right), Shift(source.top, occupied.bottom)};
+        if (CanUseOpaqueRectangle(settings, rect.right - rect.left, rect.bottom - rect.top)) {
+            work.rectangular = 1;
+            return PF_Err_NONE;
+        }
+        if (concave && HasArea(work.seeds)) {
+            tracedRuns = PrepareRunJoins(work, settings, spans, joins);
+        }
     }
 
-    const auto* plane = static_cast<const float*>(hostAlpha.Data());
-    const auto joins = miter::PrepareJoins(source.left, source.top, source.right, source.bottom,
-        output.left, output.top, output.right, output.bottom, settings, [&](std::int64_t x, std::int64_t y) {
-            return coverage::Unit(plane[(y - source.top) * work.source.width + (x - source.left)]);
-        });
+    const auto bounds = work.seeds;
+    if (!trace || !HasArea(bounds)) {
+        return PF_Err_NONE;
+    }
+    if (!tracedRuns) {
+        // Crop only the temporary alpha view. Composition must still see the full
+        // source, including any RGB under entirely transparent pixels.
+        auto crop = work.source;
+        crop.data += static_cast<cuda::DeviceAddress>(bounds.top - source.top) * crop.rowBytes +
+                     static_cast<cuda::DeviceAddress>(bounds.left - source.left) * 4 * sizeof(float);
+        crop.originX = bounds.left;
+        crop.originY = bounds.top;
+        crop.width = bounds.right - bounds.left;
+        crop.height = bounds.bottom - bounds.top;
+        Scratch hostAlpha(devices, in->effect_ref, index, Scratch::Location::Host);
+        const auto alphaBytes = static_cast<std::size_t>(crop.width) * crop.height * sizeof(float);
+        if (const auto err = readAlpha(hostAlpha, alphaBytes, crop, device.extractAlpha, crop.width, 16, 16)) {
+            return err;
+        }
+        const auto* plane = static_cast<const float*>(hostAlpha.Data());
+        joins = miter::PrepareJoins(bounds.left, bounds.top, bounds.right, bounds.bottom,
+            output.left, output.top, output.right, output.bottom, settings, [&](std::int64_t x, std::int64_t y) {
+                return plane[(y - bounds.top) * crop.width + (x - bounds.left)];
+            });
+    }
     work.traceCorners = joins.traceCorners;
     if (joins.patches.empty()) {
         return PF_Err_NONE;
+    }
+    if (joins.hasConcave && settings.fillMode == FillMode::SourceColor &&
+        (joins.traceCorners || coverage::Unit(settings.cornerRoundness) == 1.0)) {
+        work.concaveReach = ConcaveRadius(settings);
     }
     if (joins.patches.size() > static_cast<std::size_t>(std::numeric_limits<cuda::Index>::max())) {
         return PF_Err_OUT_OF_MEMORY;
@@ -345,18 +434,20 @@ PF_Err PrepareGpuJoins(PF_InData* in, const PF_GPUDeviceSuite1& devices, A_u_lon
 PF_Err RenderBands(PF_InData* in, const PF_GPUDeviceSuite1& devices, A_u_long index,
                    const Device& device, CudaStream stream, cuda::Work& work, const Settings& settings)
 {
-    const auto source = Bounds(work.source);
+    const auto source = work.seeds;
     const auto output = Bounds(work.destination);
     const auto width = output.right - output.left;
     const auto height = output.bottom - output.top;
-    const auto padX = Padding(settings, settings.pixelSizeX);
-    const auto padY = Padding(settings, settings.pixelSizeY);
+    const auto padX = work.concaveReach > 0 ? SamplePadding(settings, settings.pixelSizeX)
+                                           : Padding(settings, settings.pixelSizeX);
+    const auto padY = work.concaveReach > 0 ? SamplePadding(settings, settings.pixelSizeY)
+                                           : Padding(settings, settings.pixelSizeY);
     const auto seeds = SeedBounds(source, output, padX, padY);
     work.padY = padY;
 
     Scratch scratch(devices, in->effect_ref, index);
     int bandWidth = width;
-    if (work.source.data && (padX || padY) && HasArea(seeds)) {
+    if (!work.rectangular && work.source.data && (padX || padY) && HasArea(seeds)) {
         const auto rows = static_cast<std::size_t>(seeds.bottom - seeds.top);
         const auto bytesPerColumn = (rows * 3 + static_cast<std::size_t>(height)) * sizeof(std::int32_t);
         constexpr std::size_t maxScratchBytes = 32 * 1024 * 1024;
@@ -372,7 +463,9 @@ PF_Err RenderBands(PF_InData* in, const PF_GPUDeviceSuite1& devices, A_u_long in
     for (int left = output.left; left < output.right && result == kSuccess;) {
         const int right = std::min(Shift(left, bandWidth), output.right);
         work.output = {left, output.top, right, output.bottom};
-        work.seeds = SeedBounds(source, work.output, padX, padY);
+        if (!work.rectangular) {
+            work.seeds = SeedBounds(source, work.output, padX, padY);
+        }
         work.columnNearest = 0;
         const int columns = right - left;
         if (scratch.Address() && HasArea(work.seeds)) {
@@ -423,7 +516,9 @@ PF_Err Setup(PF_InData* in, PF_OutData* out, PF_GPUDeviceSetupExtra& extra)
         device->driver.function(&device->findRows, device->module, "StrokeFindRowSeeds") != kSuccess ||
         device->driver.function(&device->findColumns, device->module, "StrokeFindColumnSeeds") != kSuccess ||
         device->driver.function(&device->compose, device->module, "StrokeCompose") != kSuccess ||
-        device->driver.function(&device->extractAlpha, device->module, "StrokeExtractAlpha") != kSuccess) {
+        device->driver.function(&device->extractAlpha, device->module, "StrokeExtractAlpha") != kSuccess ||
+        device->driver.function(&device->analyzeRows, device->module, "StrokeAnalyzeRows") != kSuccess ||
+        device->driver.function(&device->analyzeRuns, device->module, "StrokeAnalyzeRuns") != kSuccess) {
         return PF_Err_NONE;
     }
 

@@ -826,12 +826,186 @@ void TestTiledRendering()
     }
 }
 
+void TestRectangleProfiles()
+{
+    Image<float> source(-8, -9, 144, 48, 5);
+    for (int y = -3; y < 22; ++y) {
+        for (int x = 1; x < 32; ++x) {
+            source.At(x, y) = {1.0f, x / 32.0f, (y + 4) / 26.0f, 0.0f};
+        }
+    }
+    // A remote, separate contour forces the general renderer without
+    // influencing the nearest seed or the visible joins in this tile.
+    auto reference = source;
+    reference.At(119, 7)[0] = 1.0f;
+    Image<float> actual(-14, -16, 60, 54, 3);
+    auto expected = actual;
+    stroke::Settings settings;
+    settings.contourCorners = true;
+    settings.width = 8.75f;
+    settings.feather = 1.4f;
+    settings.opacity = 0.63f;
+    settings.gradientStartOpacity = 0.24f;
+    settings.gradientEndOpacity = 0.81f;
+    for (const auto mode : {stroke::FillMode::SourceColor, stroke::FillMode::DistanceGradient,
+                            stroke::FillMode::Solid}) {
+        settings.fillMode = mode;
+        for (const auto roundness : {0.0f, 0.17f, 0.4f, 0.5f, 0.99f, 1.0f}) {
+            settings.cornerRoundness = roundness;
+            for (const auto scale : {0.75f, 1.0f, 1.333f}) {
+                settings.pixelSizeY = scale;
+                stroke::RenderStroke(reference.Input(), expected.Output(), settings);
+                stroke::RenderStroke(source.Input(), actual.Output(), settings);
+                Check(actual.pixels == expected.pixels, "Rectangular stroke differs from a general contour");
+                settings.opaqueRectangle = true;
+                stroke::RenderStroke(source.Input(1, -3, 32, 22), actual.Output(), settings);
+                Check(actual.pixels == expected.pixels, "Host solid hint changed the stroke");
+                settings.opaqueRectangle = false;
+            }
+        }
+    }
+    settings.cornerRoundness = 0.0f;
+    for (const auto alpha : {0.0f, 0.25f}) {
+        source.At(12, 14)[0] = alpha;
+        stroke::RenderStroke(source.Input(), actual.Output(), settings);
+        Check(actual.At(12, 14)[0] > alpha, "Rectangular optimization missed a one-pixel hole");
+    }
+}
+
+void TestConcaveRoundness()
+{
+    Image<float> source(-9, -7, 159, 114, 3);
+    Image<float> before(-27, -27, 196, 152, 2);
+    auto after = before;
+    const Image<float>::Pixel red{1.0f, 1.0f, 0.0f, 0.0f};
+    for (int y = -7; y < 107; ++y) {
+        for (int x = -9; x < 150; ++x) {
+            const bool hole = x >= 16 && x < 112 && y >= 15 && y < 83;
+            if (!hole) {
+                source.At(x, y) = red;
+            }
+        }
+    }
+    stroke::Settings settings;
+    settings.width = 12;
+    settings.feather = 0;
+    settings.contourCorners = true;
+    Check(settings.concaveRoundness == 0, "Existing projects should retain unrounded holes");
+    for (const float outer : {0.f, 0.5f, 1.f}) {
+        settings.cornerRoundness = outer;
+        settings.concaveRoundness = 0;
+        stroke::RenderStroke(source.Input(), before.Output(), settings);
+        Check(before.At(30, 29)[0] == 0, "Zero concave rounding modified the hole");
+        for (const float inner : {0.25f, 0.5f, 1.f}) {
+            settings.concaveRoundness = inner;
+            stroke::RenderStroke(source.Input(), after.Output(), settings);
+            const auto radius = settings.width * inner;
+            const auto expected = settings.width + radius * (1.0 - std::sqrt(0.5));
+            for (const int dx : {0, 1}) {
+                for (const int dy : {0, 1}) {
+                    for (int i = 0; i < 25; ++i) {
+                        const auto a = after.At(dx ? 111 - i : 16 + i, dy ? 82 - i : 15 + i)[0];
+                        if (i + 1 < expected) Check(a == 1, "Missing inner arc");
+                        if (i > expected) Check(a == 0, "Excessive inner arc");
+                    }
+                }
+            }
+            for (int y = before.y; y < before.y + before.height; ++y) {
+                for (int x = before.x; x < before.x + before.width; ++x) {
+                    if (x < 16 || x >= 112 || y < 15 || y >= 83 || (x >= 48 && x < 80)) {
+                        Check(after.At(x,y) == before.At(x,y), "Inner rounding affected source, exterior or straight spans");
+                    }
+                }
+            }
+        }
+        // A value saved above 100% by a preview build must render as 100%.
+        settings.concaveRoundness = 1.5f;
+        stroke::RenderStroke(source.Input(), before.Output(), settings);
+        Check(before.pixels == after.pixels, "Concave roundness exceeded the 100% limit");
+    }
+    settings.concaveRoundness = 1.0f;
+    settings.fillMode = stroke::FillMode::DistanceGradient;
+    settings.gradientEndOpacity = 0.25f;
+    stroke::RenderStroke(source.Input(), after.Output(), settings);
+    const auto& arc = after.At(29, 28);
+    Check(arc[1] > 0.05f && arc[1] < 0.25f && Near(arc[0], 0.25f + arc[1] * 0.75f),
+          "Distance gradient failed to follow the inner arc");
+    settings.fillMode = stroke::FillMode::SourceColor;
+    settings.feather = 1.2f;
+    stroke::RenderStroke(source.Input(), after.Output(), settings);
+    Check(after.At(30, 29) == red, "Inner arc did not use source color");
+    auto tiled = before;
+    for (int x = tiled.x; x < tiled.x + tiled.width; x += 17) {
+        stroke::RenderStroke(source.Input(), tiled.Output(x, tiled.y, std::min(x + 17, tiled.x + tiled.width),
+                                                         tiled.y + tiled.height), settings);
+    }
+    Check(tiled.pixels == after.pixels, "An inner join changed across output tile boundaries");
+
+    // Leave a 2-pixel opening after subtracting the two straight strokes.
+    for (int y = 41; y < 83; ++y) {
+        for (int x = 16; x < 112; ++x) source.At(x, y) = red;
+    }
+    settings.feather = 0;
+    settings.concaveRoundness = 1.0f;
+    stroke::RenderStroke(source.Input(), after.Output(), settings);
+    Check(after.At(64, 27)[0] == 0 && after.At(64, 28)[0] == 0, "Narrow hole was filled");
+}
+
+void TestTiltedConcaveRoundness()
+{
+    Image<float> source(0, 0, 374, 237, 7);
+    Image<float> before(0, 0, source.width, source.height);
+    auto after = before;
+    const auto local = [](int x, int y) {
+        return std::pair{(x - 187) * 0.84f + (y - 116) * 0.542f,
+                         (y - 116) * 0.84f - (x - 187) * 0.542f};
+    };
+    for (int y = 8; y < source.height - 8; ++y) {
+        for (int x = 8; x < source.width - 8; ++x) {
+            const auto [u, v] = local(x, y);
+            const float distance = std::max(std::abs(u) - 51.5f, std::abs(v) - 63.25f);
+            source.At(x, y) = {std::clamp(distance, 0.f, 1.f), 1.f, 0.f, 0.f};
+        }
+    }
+    stroke::Settings settings;
+    settings.width = 19;
+    settings.feather = 1;
+    settings.contourCorners = true;
+    for (const float outer : {0.f, 0.5f, 1.f}) {
+        settings.cornerRoundness = outer;
+        settings.concaveRoundness = 0;
+        stroke::RenderStroke(source.Input(), before.Output(), settings);
+        settings.concaveRoundness = 0.5f;
+        stroke::RenderStroke(source.Input(), after.Output(), settings);
+        // A square profile reaches farther along diagonal normals. An arc
+        // placed at the circular offset can be completely hidden by the stroke.
+        std::array<double, 4> added{};
+        for (int y = 0; y < source.height; ++y) {
+            for (int x = 0; x < source.width; ++x) {
+                const auto [u, v] = local(x, y);
+                if (std::abs(u) > 51.5f || std::abs(v) > 63.25f ||
+                    std::abs(u) < 10.f || std::abs(v) < 10.f) {
+                    Check(before.At(x, y) == after.At(x, y), "Tilted fillet changed a straight edge or exterior");
+                }
+                const float delta = after.At(x, y)[0] - before.At(x, y)[0];
+                Check(delta >= 0, "Tilted fillet cut into the stroke");
+                added[(u > 0 ? 1 : 0) + (v > 0 ? 2 : 0)] += delta;
+            }
+        }
+        for (const auto area : added) {
+            Check(area > 5, "Missing arc in a tilted hole");
+        }
+    }
+}
+
 void TestDistanceFieldBandBoundary()
 {
     Image<std::uint8_t> source(0, 0, 2100, 1040);
     Image<std::uint8_t> full(0, 0, 2100, 1040);
     Image<std::uint8_t> slice(1990, 0, 80, 1040, 1);
-    for (int y = 1; y < source.height; y += 4) {
+    // Keep all rows active so the 2 Mi-cell scratch limit still splits the
+    // output near x=2016 after empty-row compaction.
+    for (int y = 0; y < source.height; ++y) {
         source.At(2005 + y % 37, y) = {255, 220, 0, 0};
         source.At(2010 + y % 71, y) = {255, 0, 255, 0};
     }
@@ -871,6 +1045,9 @@ int main()
         TestPassThroughAndEmpty();
         TestNearestSeeds();
         TestTiledRendering();
+        TestRectangleProfiles();
+        TestConcaveRoundness();
+        TestTiltedConcaveRoundness();
         TestDistanceFieldBandBoundary();
         std::cout << "All stroke render tests passed\n";
         return 0;
