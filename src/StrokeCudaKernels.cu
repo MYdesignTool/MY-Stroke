@@ -157,18 +157,27 @@ template<CornerProfile Profile>
 __device__ void FindColumnSeeds(const Work& work, Index column, Index columns, double roundness)
 {
     const auto x = static_cast<Coordinate>(work.output.left) + column;
-    const auto top = static_cast<Coordinate>(work.output.top);
-    const auto bottom = static_cast<Coordinate>(work.output.bottom);
+    const auto height = work.output.bottom - work.output.top;
+    const auto slice = (height - 1) / static_cast<Index>(gridDim.y) + 1;
+    const auto begin = slice * static_cast<Index>(blockIdx.y);
+    if (begin >= height) return;
+    const auto top = static_cast<Coordinate>(work.output.top) + begin;
+    const auto bottom = Min(top + slice, static_cast<Coordinate>(work.output.bottom));
     const auto scaleX = PixelSize(work.settings.pixelSizeX);
     const auto scaleY = PixelSize(work.settings.pixelSizeY);
     const auto reach = Positive(work.settings.width) + work.concaveReach + Positive(work.settings.feather) + scaleX;
     const auto rows = SeedRows(work);
     const auto* nearest = Scratch(work.rowNearest);
-    auto* envelopeRows = Scratch(work.envelopeRows);
-    auto* starts = Scratch(work.envelopeStarts);
-    auto* result = Scratch(work.columnNearest);
+    const auto offsetY = Offset(begin, 0, columns);
+    auto* envelopeRows = Scratch(work.envelopeRows) + offsetY;
+    auto* starts = Scratch(work.envelopeStarts) + offsetY;
+    auto* result = Scratch(work.columnNearest) + offsetY;
+    const auto first = gridDim.y == 1 ? 0 : static_cast<Index>(
+        Clamp<Coordinate>(top - work.searchY - work.seeds.top, 0, rows));
+    const auto lastRow = gridDim.y == 1 ? rows : static_cast<Index>(
+        Clamp<Coordinate>(bottom + work.searchY - work.seeds.top, 0, rows));
     Index count = 0;
-    for (Index row = 0; row < rows; ++row) {
+    for (Index row = first; row < lastRow; ++row) {
         const auto sourceColumn = nearest[Offset(row, column, columns)];
         if (sourceColumn < 0) {
             continue;
@@ -208,15 +217,19 @@ __device__ void FindColumnSeeds(const Work& work, Index column, Index columns, d
         }
         return;
     }
-    for (Index interval = 0; interval < count; ++interval) {
+    // Expand backwards in place. Every stored interval owns at least one
+    // integer row, so its writes cannot overwrite a pending start.
+    auto end = bottom;
+    for (Index interval = count - 1; interval >= 0; --interval) {
         const auto offset = Offset(interval, column, columns);
         const auto row = envelopeRows[offset];
         const auto seedY = static_cast<Coordinate>(work.seeds.top) + row;
-        const auto end = interval + 1 < count ? starts[offset + columns] : bottom;
-        for (auto y = static_cast<Coordinate>(starts[offset]); y < end; ++y) {
+        const auto start = static_cast<Coordinate>(starts[offset]);
+        for (auto y = start; y < end; ++y) {
             result[Offset(static_cast<Index>(y - top), column, columns)] =
                 y >= seedY - work.padY && y <= seedY + work.padY ? row : -1;
         }
+        end = start;
     }
 }
 
@@ -292,10 +305,13 @@ struct CornerPixel {
 };
 
 __device__ CornerPixel JoinAt(const Work& work, Coordinate x, Coordinate y,
-                              double scaleX, double scaleY, double width, double feather)
+                              double scaleX, double scaleY, double width, double feather,
+                              double coverage, double baseDistance)
 {
     CornerPixel winner{};
-    if (work.joinPatches == 0) {
+    const bool gradient = work.settings.fillMode == 2;
+    const bool needsWinner = gradient || work.settings.fillMode == 4;
+    if (!work.joinPatches || (coverage == 1.0 && !gradient)) {
         return winner;
     }
     const auto tileX = (x - work.destination.originX) / joinTileSize;
@@ -306,16 +322,37 @@ __device__ CornerPixel JoinAt(const Work& work, Coordinate x, Coordinate y,
     const auto* patches = reinterpret_cast<const stroke::miter::JoinCoverage*>(work.joinPatches);
     const auto sampleX = (static_cast<double>(x) + 0.5) * scaleX;
     const auto sampleY = (static_cast<double>(y) + 0.5) * scaleY;
+    const auto halfDiagonal = 0.5 * (scaleX + scaleY);
+    // When every nearer patch is guaranteed opaque, farther patches
+    // cannot change the minimum gradient distance or coverage.
+    const bool interior = coverage == 1.0 && baseDistance + halfDiagonal < width * 0.99999;
     for (auto i = offsets[tile]; i < offsets[tile + 1]; ++i) {
+        if (indices[i] < 0) break;
         const auto& patch = patches[indices[i]];
         if (x < patch.left || x >= patch.right || y < patch.top || y >= patch.bottom) {
             continue;
         }
         const auto distance = patch.Distance(sampleX, sampleY);
+        // Once a patch has full coverage only a closer one can win.
+        if ((winner.alpha == 1.f && distance >= winner.distance) ||
+            (interior && static_cast<float>(distance) >= baseDistance)) {
+            continue;
+        }
+        // A convex join's distance changes by at most halfDiagonal over
+        // this pixel. Bound the best of its 16 feather samples before
+        // computing any. Gradients also depend on the winning distance.
+        if (!patch.IsConcave() && feather > 0.0 && distance > width + halfDiagonal) {
+            const auto nearest = Unit((distance - halfDiagonal - width) / feather);
+            const auto upper = 1.0 - stroke::coverage::SmoothStep(nearest);
+            const auto target = gradient ? static_cast<double>(winner.alpha)
+                                         : Max(coverage, static_cast<double>(winner.alpha));
+            if (upper + 1.0e-6 < target) continue;
+        }
         const auto alpha = static_cast<float>(patch.PixelCoverage(sampleX, sampleY, scaleX, scaleY,
                                                                    width, feather, distance));
         if (alpha > 0.0f && (alpha > winner.alpha || (alpha == winner.alpha && distance < winner.distance))) {
             winner = {alpha, static_cast<float>(distance), patch.sourceX, patch.sourceY, patch.IsConcave()};
+            if (alpha == 1.f && !needsWinner) break;
         }
     }
     return winner;
@@ -340,7 +377,7 @@ __device__ __noinline__ stroke::TextureSample SampleTexture(Image image, stroke:
 template<CornerProfile Profile>
 __device__ Pixel CompositeStroke(const Work& work, Pixel pixel, Coordinate x, Coordinate y,
                                  Coordinate seedX, Coordinate seedY, double width, double opacity, double roundness,
-                                 bool hasSeed, const CornerPixel& join)
+                                 bool hasSeed)
 {
     const auto alpha = Unit(pixel.alpha);
     const auto& settings = work.settings;
@@ -364,6 +401,7 @@ __device__ Pixel CompositeStroke(const Work& work, Pixel pixel, Coordinate x, Co
                                              Max(0.0, dy - scaleY * 0.5), roundness);
         }
     }
+    const auto join = JoinAt(work, x, y, scaleX, scaleY, width, feather, coverage, distance);
     if (join.alpha > 0.0f) {
         if (join.alpha > coverage) {
             if (!join.concave || !hasSeed) {
@@ -431,7 +469,6 @@ __device__ Pixel RenderPixel(const Work& work, Coordinate x, Coordinate y, Index
     const auto roundness = Unit(work.settings.cornerRoundness);
     Coordinate seedX, seedY;
     bool hasSeed = true;
-    CornerPixel join{};
     if (work.rectangular) {
         seedX = Clamp<Coordinate>(x, work.seeds.left, work.seeds.right - 1);
         const auto scaleX = PixelSize(work.settings.pixelSizeX);
@@ -456,23 +493,17 @@ __device__ Pixel RenderPixel(const Work& work, Coordinate x, Coordinate y, Index
         const auto nearestColumn = hasSeed ? Scratch(work.rowNearest)[Offset(nearestRow, column, columns)] : -1;
         seedX = static_cast<Coordinate>(work.source.originX) + nearestColumn;
         seedY = static_cast<Coordinate>(work.seeds.top) + nearestRow;
-        // Concave-only patches can augment any base profile, including the
-        // axial square profile, and can cover pixels beyond the seed band.
-        if (work.joinPatches) {
-            join = JoinAt(work, x, y, PixelSize(work.settings.pixelSizeX), PixelSize(work.settings.pixelSizeY),
-                          width, Positive(work.settings.feather));
-        }
     }
     if (work.traceCorners || roundness == 1.0) {
         return CompositeStroke<CornerProfile::Round>(work, pixel, x, y, seedX, seedY, width, opacity,
-                                                     roundness, hasSeed, join);
+                                                     roundness, hasSeed);
     }
     if (roundness == 0.0) {
         return CompositeStroke<CornerProfile::Square>(work, pixel, x, y, seedX, seedY, width, opacity,
-                                                      roundness, hasSeed, join);
+                                                      roundness, hasSeed);
     }
     return CompositeStroke<CornerProfile::RoundedSquare>(work, pixel, x, y, seedX, seedY, width, opacity,
-                                                         roundness, hasSeed, join);
+                                                         roundness, hasSeed);
 }
 
 // Reduce each row to nonzero bounds and a count of exactly opaque pixels.
@@ -549,6 +580,64 @@ extern "C" __global__ void StrokeAnalyzeRuns(Work work)
     AnalyzeRows<true>(work);
 }
 
+// One warp per tile. A convex join is the gauge of a shape containing
+// the unit disk, so its distance changes by at most the sample displacement.
+// Disjoint distance bounds prove one join loses throughout the tile, even
+// at all 16 AA taps. Keep concave patches and all uncertain ties in order.
+extern "C" __global__ void StrokeCullJoins(Work work)
+{
+    const auto tx = static_cast<Index>((blockIdx.x * blockDim.x + threadIdx.x) / 32);
+    if (tx >= work.joinTilesX) return;
+    const auto ty = static_cast<Index>(blockIdx.y);
+    const auto tile = ty * work.joinTilesX + tx;
+    const auto* offsets = Scratch(work.joinTileOffsets);
+    auto* indices = Scratch(work.joinTileIndices);
+    const auto* patches = reinterpret_cast<const stroke::miter::JoinCoverage*>(work.joinPatches);
+    const auto begin = offsets[tile];
+    const auto end = offsets[tile + 1];
+    if (end - begin < 6) return;
+
+    const auto lane = static_cast<Index>(threadIdx.x & 31);
+    const auto left = work.destination.originX + tx * joinTileSize;
+    const auto top = work.destination.originY + ty * joinTileSize;
+    const auto w = Min(joinTileSize, work.destination.width - tx * joinTileSize);
+    const auto h = Min(joinTileSize, work.destination.height - ty * joinTileSize);
+    const auto sx = PixelSize(work.settings.pixelSizeX);
+    const auto sy = PixelSize(work.settings.pixelSizeY);
+    const auto x = (left + 0.5 * w) * sx;
+    const auto y = (top + 0.5 * h) * sy;
+    const auto extent = 0.5 * (w * sx + h * sy);
+    double upper = Positive(work.settings.width) + Positive(work.settings.feather);
+    for (auto i = begin + lane; i < end; i += 32) {
+        const auto& p = patches[indices[i]];
+        if (!p.IsConcave() && p.left <= left && p.top <= top &&
+            p.right >= left + w && p.bottom >= top + h) {
+            upper = Min(upper, p.Distance(x, y) + extent);
+        }
+    }
+    constexpr auto all = 0xffffffffu;
+    for (int stride = 16; stride; stride /= 2) {
+        upper = Min(upper, __shfl_down_sync(all, upper, stride));
+    }
+    const auto limit = __shfl_sync(all, upper, 0) + extent;
+    const auto tolerance = 1.0e-5 * Max(1.0, limit);
+    auto write = begin;
+    for (auto base = begin; base < end; base += 32) {
+        const auto i = base + lane;
+        const auto id = i < end ? indices[i] : -1;
+        bool keep = false;
+        if (id >= 0) {
+            const auto& p = patches[id];
+            keep = p.IsConcave() || p.Distance(x, y) <= limit + tolerance;
+        }
+        const auto mask = __ballot_sync(all, keep);
+        __syncwarp();
+        if (keep) indices[write + __popc(mask & ((1u << lane) - 1))] = id;
+        write += __popc(mask);
+    }
+    if (lane == 0 && write < end) indices[write] = -1;
+}
+
 extern "C" __global__ void StrokeExtractAlpha(Work work)
 {
     const auto column = static_cast<Index>(blockIdx.x * blockDim.x + threadIdx.x);
@@ -561,8 +650,94 @@ extern "C" __global__ void StrokeExtractAlpha(Work work)
     reinterpret_cast<float*>(work.joinAlpha)[Offset(row, column, work.source.width)] = PixelAt(work.source, x, y)->alpha;
 }
 
+// One block builds a compact index for a source row. A bit marks each
+// eligible pixel, each nonempty word and each nonempty group of 32 words.
+// All output columns can then query both neighbours independently.
+__device__ void IndexRow(const Work& work, Index row)
+{
+    using stroke::cuda::seedRowLimit;
+    using stroke::cuda::seedRowThreads;
+    __shared__ unsigned pixels[seedRowLimit / 32];
+    __shared__ unsigned words[seedRowLimit / 1024];
+    __shared__ unsigned groups;
+    const auto lane = static_cast<Index>(threadIdx.x);
+    const auto width = work.seeds.right - work.seeds.left;
+    const auto y = static_cast<Coordinate>(work.seeds.top) + row;
+    const auto* src = PixelAt(work.source, work.seeds.left, y);
+    const auto threshold = Unit(work.settings.alphaThreshold / 255.0);
+    const auto wordCount = (width + 31) / 32;
+    const auto groupCount = (wordCount + 31) / 32;
+    for (Index i = lane; i < wordCount * 32; i += seedRowThreads) {
+        const auto a = i < width ? src[i].alpha : 0.f;
+        const unsigned mask = __ballot_sync(0xffffffffu, a > 0.f && a >= threshold);
+        if ((i & 31) == 0) pixels[i / 32] = mask;
+    }
+    __syncthreads();
+    for (Index i = lane; i < groupCount * 32; i += seedRowThreads) {
+        const unsigned mask = __ballot_sync(0xffffffffu, i < wordCount && pixels[i] != 0);
+        if ((i & 31) == 0) words[i / 32] = mask;
+    }
+    __syncthreads();
+    if (lane < 32) {
+        const unsigned mask = __ballot_sync(0xffffffffu, lane < groupCount && words[lane] != 0);
+        if (lane == 0) groups = mask;
+    }
+    __syncthreads();
+    const auto columns = work.output.right - work.output.left;
+    auto* nearest = Scratch(work.rowNearest) + Offset(row, 0, columns);
+    const auto base = work.seeds.left - work.source.originX;
+    for (Index column = lane; column < columns; column += seedRowThreads) {
+        if (groups == 0) {
+            nearest[column] = -1;
+            continue;
+        }
+        const auto x = Clamp<Coordinate>(static_cast<Coordinate>(work.output.left) + column - work.seeds.left,
+                                         0, width - 1);
+        const auto word = static_cast<Index>(x) / 32;
+        const auto group = word / 32;
+        const auto bit = static_cast<Index>(x) & 31;
+        const auto mask = pixels[word];
+        if (mask & (1u << bit)) {
+            nearest[column] = base + static_cast<Index>(x);
+            continue;
+        }
+        // The queried bit is empty. Inclusive prefixes/suffixes avoid shifting by 32.
+        const auto prefix = 0xffffffffu >> (31 - bit);
+        const auto suffix = 0xffffffffu << bit;
+        Index left = -seedRowLimit, right = seedRowLimit * 2;
+        if (mask & prefix) {
+            left = word * 32 + 31 - __clz(mask & prefix);
+        } else {
+            const auto earlier = words[group] & ((1u << (word & 31)) - 1);
+            const auto priorGroups = groups & ((1u << group) - 1);
+            if (earlier || priorGroups) {
+                const auto g = earlier ? group : 31 - __clz(priorGroups);
+                const auto w = g * 32 + 31 - __clz(earlier ? earlier : words[g]);
+                left = w * 32 + 31 - __clz(pixels[w]);
+            }
+        }
+        if (mask & suffix) {
+            right = word * 32 + __ffs(mask & suffix) - 1;
+        } else {
+            const auto later = words[group] & ~(0xffffffffu >> (31 - (word & 31)));
+            const auto nextGroups = groups & ~(0xffffffffu >> (31 - group));
+            if (later || nextGroups) {
+                const auto g = later ? group : __ffs(nextGroups) - 1;
+                const auto w = g * 32 + __ffs(later ? later : words[g]) - 1;
+                right = w * 32 + __ffs(pixels[w]) - 1;
+            }
+        }
+        nearest[column] = base + (x - left <= right - x ? left : right);
+    }
+}
+
 extern "C" __global__ void StrokeFindRowSeeds(Work work)
 {
+    if (work.seeds.right - work.seeds.left <= stroke::cuda::seedRowLimit) {
+        IndexRow(work, static_cast<Index>(blockIdx.x));
+        return;
+    }
+    // Wider input worlds use the streaming scan without a shared-memory size limit.
     const auto row = static_cast<Index>(blockIdx.x * blockDim.x + threadIdx.x);
     if (row >= SeedRows(work)) {
         return;

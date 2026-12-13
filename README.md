@@ -14,7 +14,9 @@ MY Stroke 是面向 After Effects 2023（23.x）及以上版本的 Windows x64 �
 
 在「文件 → 项目设置 → 视频渲染和效果」中选择 Mercury GPU 加速（CUDA）。插件通过 AE 的 32 位浮点 GPU 渲染接口在 Windows 的 NVIDIA 显卡上绘制并合成描边，支持「圆角程度」和「凹角圆滑度」的全部取值。选择软件渲染或 AE 提供其他 GPU 后端时使用 CPU。安装已编译的插件时使用现有 NVIDIA 驱动即可。[Adobe GPU 设置说明](https://helpx.adobe.com/in/after-effects/desktop/get-started/technical-requirements/basics-gpu-after-effects.html)
 
-对于确认完全不透明的矩形，插件可直接计算描边，跳过轮廓追踪和距离场构建。其他图形在「圆角程度」低于 100% 或「凹角圆滑度」高于 0% 时，由 CPU 追踪轮廓并计算转角位置，CUDA 负责绘制。开启凹角圆滑后，如果 Alpha 只有全透明和全不透明两种值，且每行最多有两段不透明区域，GPU 只需传回每行的区间信息。带抗锯齿边缘或更复杂的轮廓则传回有效范围内的 Alpha 数据。
+五种填充和十种纹理拼贴都支持 CUDA。插件对确认完全不透明的矩形直接计算描边。未选纹理的图层填充、两端都完全透明的渐变，以及粗细或不透明度为零的描边均可跳过 GPU 距离场计算。
+
+其他图形在「圆角程度」低于 100% 或「凹角圆滑度」高于 0% 时，由 CPU 追踪轮廓并计算转角位置，CUDA 负责绘制。对于只有全透明和全不透明像素、且每行最多有两段不透明区域的蒙版，GPU 可只传回每行的区间信息。带抗锯齿边缘或更复杂的轮廓则传回有效范围内的 Alpha 数据。密集轮廓、大面积羽化和高分辨率仍会增加渲染时间。
 
 在「编辑 → 首选项 → 内存与性能」中启用多帧渲染，可让 AE 同时处理不同帧。每帧使用独立工作区。CUDA 距离场分块计算，每帧临时距离场缓冲最多 32 MiB。需要追踪轮廓时另用 Alpha 平面和接合数据的临时缓冲。对带透明边距的输入，GPU 可先确定有效范围，减少传回 CPU 的 Alpha 数据量。[Adobe 多帧渲染说明](https://helpx.adobe.com/mena_en/after-effects/desktop/render-and-export/multi-frame-rendering/multi-frame-rendering.html)
 

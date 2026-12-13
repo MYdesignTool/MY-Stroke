@@ -7,7 +7,12 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <memory>
 #include <vector>
+
+#if defined(_M_X64) || defined(__SSE2__)
+#include <emmintrin.h>
+#endif
 
 namespace stroke::miter {
 
@@ -51,6 +56,36 @@ struct Fillet {
     double maxOffset;
     std::int64_t sourceX;
     std::int64_t sourceY;
+};
+
+// Preserve subpixel alpha for contour interpolation, but let the initial
+// threshold pass classify a contiguous row at a time.
+struct PlaneAlphaReader {
+    const float* pixels;
+    std::int64_t left;
+    std::int64_t top;
+    std::int64_t stride;
+
+    float operator()(std::int64_t x, std::int64_t y) const
+    {
+        return pixels[(y - top) * stride + (x - left)];
+    }
+};
+
+template<class Row, class Gap>
+struct RunAlphaReader {
+    const Row* rows;
+    const Gap* gaps;
+    std::int64_t left;
+    std::int64_t top;
+
+    float operator()(std::int64_t x, std::int64_t y) const
+    {
+        const auto& row = rows[y - top];
+        const auto& gap = gaps[y - top];
+        const auto u = x - left;
+        return u >= row.left && u < row.right && (u < gap.firstEnd || u >= gap.lastStart) ? 1.f : 0.f;
+    }
 };
 
 namespace detail {
@@ -97,6 +132,65 @@ inline bool Inside(double alpha, double threshold)
 {
     return alpha > 0.0 && alpha >= threshold;
 }
+
+template<class ReadAlpha>
+void ClassifyRow(std::uint8_t* row, std::size_t width, std::int64_t x, std::int64_t y,
+                 double threshold, ReadAlpha readAlpha)
+{
+    for (std::size_t i = 0; i < width; ++i) {
+        row[i] = Inside(readAlpha(x + static_cast<std::int64_t>(i), y), threshold);
+    }
+}
+
+template<class Row, class Gap>
+void ClassifyRow(std::uint8_t* row, std::size_t width, std::int64_t x, std::int64_t y,
+                 double, RunAlphaReader<Row, Gap> read)
+{
+    const auto& range = read.rows[y - read.top];
+    const auto& gap = read.gaps[y - read.top];
+    const auto offset = read.left - x;
+    const auto clip = [&](std::int64_t u) {
+        return std::clamp<std::int64_t>(offset + u, 0, static_cast<std::int64_t>(width));
+    };
+    std::memset(row, 0, width);
+    const auto begin = clip(range.left);
+    const auto finish = clip(range.right);
+    if (begin < finish) {
+        std::memset(row + begin, 1, finish - begin);
+        if (gap.firstEnd < gap.lastStart) {
+            const auto from = clip(gap.firstEnd);
+            std::memset(row + from, 0, clip(gap.lastStart) - from);
+        }
+    }
+}
+
+#if defined(_M_X64) || defined(__SSE2__)
+inline void ClassifyRow(std::uint8_t* row, std::size_t width, std::int64_t x, std::int64_t y,
+                        double threshold, PlaneAlphaReader read)
+{
+    // Compare strictly against the greatest float below the threshold.
+    // This preserves both equality and the transparent exclusion at zero.
+    auto cutoff = static_cast<float>(threshold);
+    if (cutoff >= threshold && cutoff > 0.f) {
+        cutoff = std::nextafter(cutoff, 0.f);
+    }
+    const auto level = _mm_set1_ps(cutoff);
+    const auto classify = [&](const float* pixels) {
+        return _mm_castps_si128(_mm_cmpgt_ps(_mm_loadu_ps(pixels), level));
+    };
+    const auto* pixels = read.pixels + (y - read.top) * read.stride + (x - read.left);
+    std::size_t i = 0;
+    for (; i + 16 <= width; i += 16) {
+        const auto lo = _mm_packs_epi32(classify(pixels + i), classify(pixels + i + 4));
+        const auto hi = _mm_packs_epi32(classify(pixels + i + 8), classify(pixels + i + 12));
+        const auto mask = _mm_and_si128(_mm_packs_epi16(lo, hi), _mm_set1_epi8(1));
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(row + i), mask);
+    }
+    for (; i < width; ++i) {
+        row[i] = Inside(pixels[i], threshold);
+    }
+}
+#endif
 
 // Each byte represents one cell. Load unaligned neighbor columns without
 // aliasing the byte buffer or requiring a particular SIMD instruction set.
@@ -373,7 +467,11 @@ std::vector<Join> FindJoins(std::int64_t left, std::int64_t top, std::int64_t ri
     };
     constexpr std::size_t blockSize = sizeof(std::uint64_t);
     const auto stride = (cols + blockSize - 1) / blockSize * blockSize;
-    std::vector<std::uint8_t> cells(stride * rows);
+    // Tracing only enters cells with a crossing. Keep a compact index of
+    // potential starts so untouched blocks need neither clearing nor reading.
+    const auto cellCount = stride * rows;
+    std::unique_ptr<std::uint8_t[]> cells(new std::uint8_t[cellCount]);
+    std::vector<std::uint8_t> starts((cellCount + 63) / 64);
     std::vector<std::uint8_t> previous(stride + 1);
     std::vector<std::uint8_t> current(stride + 1);
     for (std::size_t row = 0; row < rows; ++row) {
@@ -381,9 +479,7 @@ std::vector<Join> FindJoins(std::int64_t left, std::int64_t top, std::int64_t ri
         if (row + 1 < rows) {
             // The threshold is in [0,1]. Classify once per source sample,
             // reserving normalized alpha reads for saddles and contour edges.
-            for (std::size_t column = 1; column < cols; ++column) {
-                current[column] = Inside(readAlpha(left + static_cast<std::int64_t>(column) - 1, y), threshold);
-            }
+            ClassifyRow(current.data() + 1, cols - 1, left, y, threshold, readAlpha);
         } else {
             std::fill(current.begin(), current.end(), std::uint8_t{});
         }
@@ -398,7 +494,13 @@ std::vector<Join> FindJoins(std::int64_t left, std::int64_t top, std::int64_t ri
             if (!crossings) {
                 continue;
             }
-            auto* block = cells.data() + row * stride + column;
+            const auto offsetInGrid = row * stride + column;
+            // In row-major order a loop's first cell cannot exit to an
+            // earlier row or column. Its bottom and right edges must cross.
+            if ((b ^ c) & (c ^ d)) {
+                starts[offsetInGrid / 64] |= static_cast<std::uint8_t>(1u << ((offsetInGrid / blockSize) % 8));
+            }
+            auto* block = cells.get() + offsetInGrid;
             const auto masks = a | (b << 1) | (c << 2) | (d << 3);
             std::memcpy(block, &masks, sizeof(masks));
             const auto saddles = (a ^ b) & (a ^ d) & (c ^ d);
@@ -427,10 +529,17 @@ std::vector<Join> FindJoins(std::int64_t left, std::int64_t top, std::int64_t ri
     std::vector<Span> spans;
     std::vector<Line> lines;
     std::vector<bool> joined;
-    for (std::size_t start = 0; start < cells.size(); ++start) {
-        if (start % blockSize == 0 && !LoadCells(cells.data() + start)) {
-            start += blockSize - 1;
-            continue;
+    for (std::size_t start = 0; start < cellCount; ++start) {
+        if (start % blockSize == 0) {
+            const auto group = starts[start / 64];
+            if (!group) {
+                start += 63;
+                continue;
+            }
+            if (!(group & (1u << ((start / blockSize) % 8)))) {
+                start += blockSize - 1;
+                continue;
+            }
         }
         const auto* entrance = Edges(cells[start]);
         for (int first = 0; first < 2 && entrance[first].from >= 0; ++first) {
@@ -440,20 +549,20 @@ std::vector<Join> FindJoins(std::int64_t left, std::int64_t top, std::int64_t ri
             loop.clear();
             auto index = start;
             auto edge = first;
+            auto x = static_cast<std::int64_t>(start % stride);
+            auto y = static_cast<std::int64_t>(start / stride);
             do {
                 auto& cell = cells[index];
                 const auto crossing = Edges(cell)[edge];
-                const auto x = static_cast<std::int64_t>(index % stride);
-                const auto y = static_cast<std::int64_t>(index / stride);
                 loop.push_back(EdgeSample(left + x - 1, top + y - 1, crossing.from, threshold, alpha));
                 cell = static_cast<std::uint8_t>(cell | (32 << edge));
-                const auto nextX = x + nextColumn[crossing.to];
-                const auto nextY = y + nextRow[crossing.to];
-                if (nextX < 0 || nextX >= static_cast<std::int64_t>(cols) ||
-                    nextY < 0 || nextY >= static_cast<std::int64_t>(rows)) {
+                x += nextColumn[crossing.to];
+                y += nextRow[crossing.to];
+                if (x < 0 || x >= static_cast<std::int64_t>(cols) ||
+                    y < 0 || y >= static_cast<std::int64_t>(rows)) {
                     break;
                 }
-                index = static_cast<std::size_t>(nextY) * stride + static_cast<std::size_t>(nextX);
+                index = static_cast<std::size_t>(y) * stride + static_cast<std::size_t>(x);
                 const auto* exits = Edges(cells[index]);
                 const auto opposite = (crossing.to + 2) % 4;
                 edge = exits[0].from == opposite ? 0 : (exits[1].from == opposite ? 1 : -1);

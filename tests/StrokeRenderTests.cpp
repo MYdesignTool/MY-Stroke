@@ -1,5 +1,6 @@
 #include "StrokeRender.h"
 #include "StrokeCoverage.h"
+#include "StrokeMiter.h"
 
 #include <algorithm>
 #include <array>
@@ -872,6 +873,55 @@ void TestRectangleProfiles()
     }
 }
 
+void TestContourAlphaReaders()
+{
+    using namespace stroke::miter;
+    constexpr int left = -21, top = -14, width = 37, height = 29, pitch = 41;
+    using Bits = std::array<std::uint8_t, width>;
+    struct Row { int left, right; };
+    struct Gap { int firstEnd, lastStart; };
+    Row rows[height]{};
+    Gap gaps[height]{};
+    float pixels[height * pitch]{};
+    for (int y = 2; y < height - 2; ++y) {
+        rows[y] = {2, 35};
+        gaps[y] = (y >= 9 && y < 20) ? Gap{9, 26} : Gap{35, 2};
+        for (int x = 2; x < 35; ++x) {
+            pixels[y * pitch + x] = (y < 9 || y >= 20 || x < 9 || x >= 26) ? 1.f : 0.f;
+        }
+    }
+    // Row zero holds fractional probes outside the binary contour bounds.
+    for (const int x : {4, 19, 34}) pixels[x] = 0.5f;
+    pixels[5] = 128.f / 255.f;
+    const auto scalar = [&](std::int64_t x, std::int64_t y) { return pixels[(y - top) * pitch + x - left]; };
+    const PlaneAlphaReader plane{pixels, left, top, pitch};
+    const RunAlphaReader<Row, Gap> runs{rows, gaps, left, top};
+    for (const double threshold : {0.0, 0.5, std::nextafter(0.5, 1.0), 128.0 / 255, 1.0}) {
+        const auto trace = [&](auto read) {
+            std::vector<Fillet> inner;
+            const auto outer = FindJoins(left, top + 1, left + width, top + height, 1, 1, threshold, 8, read, &inner);
+            Check(outer.size() == 4 && inner.size() == 4, "Missing corners on the perforated rectangle");
+            std::vector<std::array<double, 4>> corners;
+            for (const auto& c : outer) corners.push_back({c.vertex.x, c.vertex.y, c.axis.x, c.axis.y});
+            for (const auto& c : inner) corners.push_back({c.vertex.x, c.vertex.y, c.axis.x, c.axis.y});
+            return corners;
+        };
+        const auto reference = trace(scalar);
+        Check(trace(plane) == reference && trace(runs) == reference, "Alpha readers traced different corners");
+
+        // Crop through both runs and the gap. Test a narrow row and a partial SIMD tail.
+        for (const int count : {7, 17, 33}) {
+            const auto classify = [&](auto read, int row) {
+                Bits bits{};
+                detail::ClassifyRow(bits.data(), count, left + 3, top + row, threshold, read);
+                return bits;
+            };
+            Check(classify(runs, 10) == classify(scalar, 10), "Run clipping changed the binary row");
+            Check(classify(plane, 0) == classify(scalar, 0), "Plane threshold changed a fractional sample");
+        }
+    }
+}
+
 void TestConcaveRoundness()
 {
     Image<float> source(-9, -7, 159, 114, 3);
@@ -1046,6 +1096,7 @@ int main()
         TestNearestSeeds();
         TestTiledRendering();
         TestRectangleProfiles();
+        TestContourAlphaReaders();
         TestConcaveRoundness();
         TestTiltedConcaveRoundness();
         TestDistanceFieldBandBoundary();

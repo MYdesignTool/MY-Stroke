@@ -12,6 +12,8 @@ using DeviceAddress = unsigned long long;
 using Index = int;
 constexpr Index joinTileSize = 32;
 constexpr Index alphaRowThreads = 128;
+constexpr Index seedRowThreads = 128;
+constexpr Index seedRowLimit = 32 * 32 * 32;
 
 struct Image {
     DeviceAddress data;
@@ -120,12 +122,13 @@ struct Work {
     Index joinTilesX;
     Index traceCorners;
     double concaveReach;
+    Index searchY;
 };
 
 static_assert(sizeof(DeviceAddress) == 8 && sizeof(Index) == 4);
 static_assert(sizeof(Image) == 32 && sizeof(Rect) == 16 && sizeof(Settings) == 128);
 static_assert(sizeof(TextureMapping) == 104);
-static_assert(sizeof(Work) == 448 && alignof(Work) == 8);
+static_assert(sizeof(Work) == 456 && alignof(Work) == 8);
 #if !defined(__CUDACC_RTC__)
 static_assert(std::is_standard_layout_v<Work> && std::is_trivial_v<Work>);
 #endif

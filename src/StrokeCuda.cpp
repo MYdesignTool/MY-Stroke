@@ -119,6 +119,7 @@ struct Device {
     CudaFunction extractAlpha = nullptr;
     CudaFunction analyzeRows = nullptr;
     CudaFunction analyzeRuns = nullptr;
+    CudaFunction cullJoins = nullptr;
 };
 
 class Scratch {
@@ -251,27 +252,28 @@ bool PrepareRunJoins(const cuda::Work& work, const Settings& settings, const cud
     const auto bounds = work.seeds;
     const auto output = Bounds(work.destination);
     joins = miter::PrepareJoins(bounds.left, bounds.top, bounds.right, bounds.bottom,
-        output.left, output.top, output.right, output.bottom, settings, [&](std::int64_t x, std::int64_t y) {
-            const auto u = x - work.source.originX;
-            const auto v = y - work.source.originY;
-            const auto& row = rows[v];
-            const auto& gap = gaps[v];
-            return u >= row.left && u < row.right && (u < gap.firstEnd || u >= gap.lastStart) ? 1.0f : 0.0f;
-        });
+        output.left, output.top, output.right, output.bottom, settings,
+        miter::RunAlphaReader<cuda::AlphaSpan, cuda::AlphaGap>{rows, gaps, work.source.originX, work.source.originY});
     return true;
 }
 
 PF_Err PrepareGpuJoins(PF_InData* in, const PF_GPUDeviceSuite1& devices, A_u_long index, const Device& device,
-                      CudaStream stream, cuda::Work& work, const Settings& settings, Scratch& joinMemory)
+                      CudaStream stream, cuda::Work& work, const Settings& settings, Scratch& joinMemory,
+                      Scratch& uploadBuffer)
 {
     const auto source = Bounds(work.source);
     const auto output = Bounds(work.destination);
-    work.seeds = source;
+    const bool invisibleGradient = (settings.fillMode == FillMode::DistanceGradient ||
+                                    settings.fillMode == FillMode::PointGradient) &&
+                                   settings.gradientStartOpacity <= 0 && settings.gradientEndOpacity <= 0;
+    // Leave seeds empty on a no-op. The compositor still copies hidden RGB
+    // and applies sharpening when only the gradient has zero opacity.
     if (!work.source.data || !HasArea(source) || !HasArea(output) ||
-        settings.width <= 0 || settings.opacity <= 0 ||
+        settings.width <= 0 || settings.opacity <= 0 || invisibleGradient ||
         (settings.fillMode == FillMode::Texture && !work.texture.data)) {
         return PF_Err_NONE;
     }
+    work.seeds = source;
     if (settings.opaqueRectangle) {
         work.rectangular = 1;
         return PF_Err_NONE;
@@ -313,9 +315,9 @@ PF_Err PrepareGpuJoins(PF_InData* in, const PF_GPUDeviceSuite1& devices, A_u_lon
     bool tracedRuns = false;
     if (CanUseOpaqueRectangle(settings, work.source.width, work.source.height)) {
         Scratch rows(devices, in->effect_ref, index, Scratch::Location::Host);
-        const auto bytes = (sizeof(cuda::AlphaSpan) + (concave ? sizeof(cuda::AlphaGap) : 0)) * work.source.height;
+        const auto bytes = (sizeof(cuda::AlphaSpan) + (trace ? sizeof(cuda::AlphaGap) : 0)) * work.source.height;
         constexpr auto threads = cuda::alphaRowThreads;
-        const auto kernel = concave ? device.analyzeRuns : device.analyzeRows;
+        const auto kernel = trace ? device.analyzeRuns : device.analyzeRows;
         if (const auto err = readAlpha(rows, bytes, work.source, kernel, threads, threads, 1)) {
             return err;
         }
@@ -328,7 +330,7 @@ PF_Err PrepareGpuJoins(PF_InData* in, const PF_GPUDeviceSuite1& devices, A_u_lon
             work.rectangular = 1;
             return PF_Err_NONE;
         }
-        if (concave && HasArea(work.seeds)) {
+        if (trace && HasArea(work.seeds)) {
             tracedRuns = PrepareRunJoins(work, settings, spans, joins);
         }
     }
@@ -354,9 +356,8 @@ PF_Err PrepareGpuJoins(PF_InData* in, const PF_GPUDeviceSuite1& devices, A_u_lon
         }
         const auto* plane = static_cast<const float*>(hostAlpha.Data());
         joins = miter::PrepareJoins(bounds.left, bounds.top, bounds.right, bounds.bottom,
-            output.left, output.top, output.right, output.bottom, settings, [&](std::int64_t x, std::int64_t y) {
-                return plane[(y - bounds.top) * crop.width + (x - bounds.left)];
-            });
+            output.left, output.top, output.right, output.bottom, settings,
+            miter::PlaneAlphaReader{plane, bounds.left, bounds.top, crop.width});
     }
     work.traceCorners = joins.traceCorners;
     if (joins.patches.empty()) {
@@ -408,7 +409,6 @@ PF_Err PrepareGpuJoins(PF_InData* in, const PF_GPUDeviceSuite1& devices, A_u_lon
     const auto offsetBytes = offsets.size() * sizeof(cuda::Index);
     const auto indexBytes = indices.size() * sizeof(cuda::Index);
     const auto bytes = patchBytes + offsetBytes + indexBytes;
-    Scratch uploadBuffer(devices, in->effect_ref, index, Scratch::Location::Host);
     if (const auto err = joinMemory.Allocate(bytes)) {
         return err;
     }
@@ -419,16 +419,17 @@ PF_Err PrepareGpuJoins(PF_InData* in, const PF_GPUDeviceSuite1& devices, A_u_lon
     std::memcpy(uploadData, joins.patches.data(), patchBytes);
     std::memcpy(uploadData + patchBytes, offsets.data(), offsetBytes);
     std::memcpy(uploadData + patchBytes + offsetBytes, indices.data(), indexBytes);
-    const auto result = device.driver.upload(joinMemory.Address(), uploadData, bytes, stream);
-    const auto sync = device.driver.synchronize(stream);
-    if (result != kSuccess || sync != kSuccess) {
-        return PF_Err_INTERNAL_STRUCT_DAMAGED;
-    }
     work.joinPatches = joinMemory.Address();
     work.joinTileOffsets = work.joinPatches + patchBytes;
     work.joinTileIndices = work.joinTileOffsets + offsetBytes;
     work.joinTilesX = tilesX;
-    return PF_Err_NONE;
+    auto result = device.driver.upload(joinMemory.Address(), uploadData, bytes, stream);
+    if (result == kSuccess && indices.size() > tileCount * 4) {
+        result = Launch(device, device.cullJoins, stream, work, tilesX * 32, tilesY, 128, 1);
+    }
+    // Keep the host buffer alive through RenderBands. Queue order makes
+    // the uploaded and culled patch list visible without a CPU wait here.
+    return result == kSuccess ? PF_Err_NONE : PF_Err_INTERNAL_STRUCT_DAMAGED;
 }
 
 PF_Err RenderBands(PF_InData* in, const PF_GPUDeviceSuite1& devices, A_u_long index,
@@ -445,13 +446,35 @@ PF_Err RenderBands(PF_InData* in, const PF_GPUDeviceSuite1& devices, A_u_long in
     const auto seeds = SeedBounds(source, output, padX, padY);
     work.padY = padY;
 
+    // Split long columns so a single thread need not sweep the entire frame.
+    // The miter extent affects join patches, not the base distance field.
+    // Source Color can still read an extended seed inside a concave patch.
+    const auto scaleX = coverage::PixelSize(settings.pixelSizeX);
+    const auto scaleY = coverage::PixelSize(settings.pixelSizeY);
+    const auto radius = coverage::Positive(settings.width) + coverage::Positive(settings.feather);
+    const auto guard = 2.0 * (scaleX + scaleY);
+    const bool extendedColor = settings.fillMode == FillMode::SourceColor && UsesConcaveCorners(settings);
+    // Even a row that is subsequently rejected by padY must take part
+    // if it can defeat an in-range color seed. The sum of both axis
+    // bounds is conservative for all three distance profiles.
+    const auto search = std::ceil((radius + work.concaveReach + guard) / scaleY) + (extendedColor ? padY : 0);
+    work.searchY = static_cast<int>(std::min<double>(std::numeric_limits<int>::max(), search));
+    const auto seedHeight = static_cast<std::int64_t>(seeds.bottom) - seeds.top;
+    const int slices = extendedColor && seedHeight * 2 < height
+        ? 1 : std::min(65535, 1 + (height - 1) / std::max(128, work.searchY));
     Scratch scratch(devices, in->effect_ref, index);
     int bandWidth = width;
     if (!work.rectangular && work.source.data && (padX || padY) && HasArea(seeds)) {
         const auto rows = static_cast<std::size_t>(seeds.bottom - seeds.top);
-        const auto bytesPerColumn = (rows * 3 + static_cast<std::size_t>(height)) * sizeof(std::int32_t);
+        // Slice intervals are nonempty and disjoint. Their stack therefore
+        // fits in the output height, even when the input includes a halo.
+        const auto stackRows = slices > 1 ? static_cast<std::size_t>(height) : rows;
+        const auto bytesPerColumn = (rows + stackRows + static_cast<std::size_t>(height)) * sizeof(std::int32_t);
         constexpr std::size_t maxScratchBytes = 32 * 1024 * 1024;
-        const auto columns = std::max<std::size_t>(1, maxScratchBytes / bytesPerColumn);
+        // In an inner join the source-color lookup can use a seed beyond
+        // the visible base stroke. Preserve the original seed band edges.
+        const auto budget = extendedColor ? (3 * rows + height) * sizeof(cuda::Index) : bytesPerColumn;
+        const auto columns = std::max<std::size_t>(1, maxScratchBytes / budget);
         bandWidth = static_cast<int>(std::min(columns, static_cast<std::size_t>(width)));
         const PF_Err err = scratch.Allocate(bytesPerColumn * static_cast<std::size_t>(bandWidth));
         if (err) {
@@ -473,11 +496,14 @@ PF_Err RenderBands(PF_InData* in, const PF_GPUDeviceSuite1& devices, A_u_long in
             const auto rowBytes = static_cast<std::size_t>(rows) * columns * sizeof(std::int32_t);
             work.rowNearest = scratch.Address();
             work.envelopeRows = work.rowNearest + rowBytes;
-            work.envelopeStarts = work.envelopeRows + rowBytes;
-            work.columnNearest = work.envelopeStarts + rowBytes;
-            result = Launch(device, device.findRows, stream, work, rows, 1, 64, 1);
+            const auto stackRows = slices > 1 ? height : rows;
+            work.columnNearest = work.envelopeRows + static_cast<std::size_t>(stackRows) * columns * sizeof(cuda::Index);
+            work.envelopeStarts = work.columnNearest;
+            constexpr auto threads = cuda::seedRowThreads;
+            const bool indexed = work.seeds.right - work.seeds.left <= cuda::seedRowLimit;
+            result = Launch(device, device.findRows, stream, work, indexed ? rows * threads : rows, 1, threads, 1);
             if (result == kSuccess) {
-                result = Launch(device, device.findColumns, stream, work, columns, 1, 64, 1);
+                result = Launch(device, device.findColumns, stream, work, columns, slices, 64, 1);
             }
         }
         if (result == kSuccess) {
@@ -516,6 +542,7 @@ PF_Err Setup(PF_InData* in, PF_OutData* out, PF_GPUDeviceSetupExtra& extra)
         device->driver.function(&device->findRows, device->module, "StrokeFindRowSeeds") != kSuccess ||
         device->driver.function(&device->findColumns, device->module, "StrokeFindColumnSeeds") != kSuccess ||
         device->driver.function(&device->compose, device->module, "StrokeCompose") != kSuccess ||
+        device->driver.function(&device->cullJoins, device->module, "StrokeCullJoins") != kSuccess ||
         device->driver.function(&device->extractAlpha, device->module, "StrokeExtractAlpha") != kSuccess ||
         device->driver.function(&device->analyzeRows, device->module, "StrokeAnalyzeRows") != kSuccess ||
         device->driver.function(&device->analyzeRuns, device->module, "StrokeAnalyzeRuns") != kSuccess) {
@@ -566,11 +593,17 @@ PF_Err Render(PF_InData* in, const PF_SmartRenderInput& request, PF_EffectWorld*
     work.settings = DeviceSettings(settings);
     work.textureMapping = settings.texture;
     Scratch joinMemory(*devices, in->effect_ref, request.device_index);
-    err = PrepareGpuJoins(in, *devices, request.device_index, *device, info.command_queuePV, work, settings, joinMemory);
-    if (err) {
-        return err;
+    Scratch uploadBuffer(*devices, in->effect_ref, request.device_index, Scratch::Location::Host);
+    err = PrepareGpuJoins(in, *devices, request.device_index, *device, info.command_queuePV, work, settings,
+                          joinMemory, uploadBuffer);
+    if (!err) {
+        err = RenderBands(in, *devices, request.device_index, *device, info.command_queuePV, work, settings);
     }
-    return RenderBands(in, *devices, request.device_index, *device, info.command_queuePV, work, settings);
+    if (err && work.joinPatches) {
+        // Allocation or launch failure can bypass the normal final wait.
+        device->driver.synchronize(info.command_queuePV);
+    }
+    return err;
 }
 
 }  // namespace stroke::gpu

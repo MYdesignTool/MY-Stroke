@@ -182,7 +182,7 @@ const UiLabels& Labels()
     return labels;
 }
 
-static_assert(STROKE_VERSION == PF_VERSION(1, 8, 0, PF_Stage_RELEASE, 1));
+static_assert(STROKE_VERSION == PF_VERSION(1, 8, 1, PF_Stage_RELEASE, 1));
 static_assert(STROKE_OUT_FLAGS == (PF_OutFlag_DEEP_COLOR_AWARE | PF_OutFlag_I_EXPAND_BUFFER |
                                    PF_OutFlag_SEND_UPDATE_PARAMS_UI | PF_OutFlag_I_DO_DIALOG));
 static_assert(STROKE_OUT_FLAGS2 ==
@@ -591,9 +591,8 @@ void DeleteSettings(void* data)
 PF_Err PreRender(PF_InData* in_data, PF_PreRenderExtra* extra)
 {
     constexpr ParamIndex renderParams[] = {
-        Mode, Width, SolidColor, AlphaThreshold, Feather, Opacity,
-        GradientStartPoint, GradientStart, GradientStartOpacity, GradientEndPoint, GradientEnd,
-        GradientEndOpacity, CornerRoundness, ConcaveRoundness, VisualWidth, SharpenAlpha,
+        Mode, Width, AlphaThreshold, Feather, Opacity,
+        CornerRoundness, ConcaveRoundness, VisualWidth, SharpenAlpha,
         LegacySquareCorners, UseLegacyCorners,
     };
     std::array<PF_ParamDef, ParamCount> values{};
@@ -609,7 +608,20 @@ PF_Err PreRender(PF_InData* in_data, PF_PreRenderExtra* extra)
             return err;
         }
     }
-    if (params[Mode]->u.pd.value == static_cast<int>(stroke::FillMode::PointGradient)) {
+    // Avoid evaluating animated or expression-driven controls hidden by
+    // the selected fill. Match the fallback to Solid in ReadAppearance.
+    const auto mode = static_cast<stroke::FillMode>(params[Mode]->u.pd.value);
+    if (mode == stroke::FillMode::DistanceGradient || mode == stroke::FillMode::PointGradient) {
+        for (const auto index : {GradientStart, GradientStartOpacity, GradientEnd, GradientEndOpacity}) {
+            if (const auto err = checkoutParam(index)) return err;
+        }
+    } else if (mode != stroke::FillMode::Texture && mode != stroke::FillMode::SourceColor) {
+        if (const auto err = checkoutParam(SolidColor)) return err;
+    }
+    if (mode == stroke::FillMode::PointGradient) {
+        for (const auto index : {GradientStartPoint, GradientEndPoint}) {
+            if (const auto err = checkoutParam(index)) return err;
+        }
         for (int index = GradientReferenceFirst; index <= GradientReferenceLast; ++index) {
             if (const auto err = checkoutParam(static_cast<ParamIndex>(index))) {
                 return err;
