@@ -375,11 +375,10 @@ __device__ __noinline__ stroke::TextureSample SampleTexture(Image image, stroke:
 }
 
 template<CornerProfile Profile>
-__device__ Pixel CompositeStroke(const Work& work, Pixel pixel, Coordinate x, Coordinate y,
+__device__ Pixel CompositeStroke(const Work& work, Pixel pixel, double sourceAlpha, Coordinate x, Coordinate y,
                                  Coordinate seedX, Coordinate seedY, double width, double opacity, double roundness,
                                  bool hasSeed)
 {
-    const auto alpha = Unit(pixel.alpha);
     const auto& settings = work.settings;
     const auto scaleX = PixelSize(settings.pixelSizeX);
     const auto scaleY = PixelSize(settings.pixelSizeY);
@@ -430,10 +429,11 @@ __device__ Pixel CompositeStroke(const Work& work, Pixel pixel, Coordinate x, Co
         textureSample = SampleTexture(work.texture, work.textureMapping, x, y);
         fillOpacity = textureSample.alpha;
     }
-    const auto strokeAlpha = (1.0 - alpha) * opacity * coverage * fillOpacity;
+    const auto strokeAlpha = (1.0 - sourceAlpha) * opacity * coverage * fillOpacity;
     if (strokeAlpha <= 0.0) {
         return pixel;
     }
+    const auto alpha = Unit(pixel.alpha);
     const auto outputAlpha = alpha + strokeAlpha;
     const auto encodedAlpha = static_cast<float>(outputAlpha);
     if (encodedAlpha == 0.0f && alpha == 0.0) {
@@ -442,6 +442,9 @@ __device__ Pixel CompositeStroke(const Work& work, Pixel pixel, Coordinate x, Co
 
     const auto color = textured ? Color{textureSample.red, textureSample.green, textureSample.blue}
                                 : FillColor(work, seedX, seedY, fraction);
+    if (work.strokeOnly) {
+        return {color.blue, color.green, color.red, encodedAlpha};
+    }
     return {CompositeChannel(pixel.blue, color.blue, alpha, strokeAlpha, outputAlpha),
             CompositeChannel(pixel.green, color.green, alpha, strokeAlpha, outputAlpha),
             CompositeChannel(pixel.red, color.red, alpha, strokeAlpha, outputAlpha),
@@ -457,13 +460,18 @@ __device__ Pixel RenderPixel(const Work& work, Coordinate x, Coordinate y, Index
     const auto opacity = Unit(work.settings.opacity);
     if (width == 0.0 || opacity == 0.0 ||
         (work.settings.fillMode == 5 && work.texture.data == 0)) {
-        return pixel;
+        return work.strokeOnly ? Pixel{} : pixel;
     }
 
     if (work.settings.sharpenSourceAlpha != 0 && hasOriginal && pixel.alpha > 0.0f && pixel.alpha < 1.0f) {
         pixel.alpha = SharpenAlpha(work, x, y, pixel.alpha);
     }
-    if (pixel.alpha >= 1.0f) {
+    // Keep the source as an occlusion mask even when the output starts transparent.
+    const auto sourceAlpha = Unit(pixel.alpha);
+    if (work.strokeOnly) {
+        pixel = {};
+    }
+    if (sourceAlpha >= 1.0) {
         return pixel;
     }
     const auto roundness = Unit(work.settings.cornerRoundness);
@@ -495,14 +503,14 @@ __device__ Pixel RenderPixel(const Work& work, Coordinate x, Coordinate y, Index
         seedY = static_cast<Coordinate>(work.seeds.top) + nearestRow;
     }
     if (work.traceCorners || roundness == 1.0) {
-        return CompositeStroke<CornerProfile::Round>(work, pixel, x, y, seedX, seedY, width, opacity,
+        return CompositeStroke<CornerProfile::Round>(work, pixel, sourceAlpha, x, y, seedX, seedY, width, opacity,
                                                      roundness, hasSeed);
     }
     if (roundness == 0.0) {
-        return CompositeStroke<CornerProfile::Square>(work, pixel, x, y, seedX, seedY, width, opacity,
+        return CompositeStroke<CornerProfile::Square>(work, pixel, sourceAlpha, x, y, seedX, seedY, width, opacity,
                                                       roundness, hasSeed);
     }
-    return CompositeStroke<CornerProfile::RoundedSquare>(work, pixel, x, y, seedX, seedY, width, opacity,
+    return CompositeStroke<CornerProfile::RoundedSquare>(work, pixel, sourceAlpha, x, y, seedX, seedY, width, opacity,
                                                          roundness, hasSeed);
 }
 

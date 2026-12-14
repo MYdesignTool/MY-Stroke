@@ -35,6 +35,7 @@ using stroke::ScopedSuite;
 
 enum ParamIndex {
     Input,
+    OutputMode,
     Mode,
     Width,
     Opacity,
@@ -99,6 +100,7 @@ enum ParamId {
     CornerRoundnessId = 35,
     UseLegacyCornersId = 36,
     ConcaveRoundnessId = 37,
+    OutputModeId = 38,
 };
 
 constexpr A_long kInputCheckout = 0;
@@ -154,6 +156,8 @@ struct UiLabels {
     UiLabel concaveRoundness{"Concave Roundness", L"凹角圆滑度"};
     UiLabel visualWidth{"Visual Width", L"视觉粗细"};
     UiLabel keepVisualWidth{"Keep Visual Width", L"保持视觉粗细"};
+    UiLabel renderMode{"Render Mode", L"渲染模式"};
+    UiLabel renderModes{"Final View|Stroke Only", L"最终视图|仅描边"};
     UiLabel sharpenAlpha{"Sharpen Source Alpha", L"锐化源 Alpha 边缘"};
     UiLabel compositionPixels{"Stroke After Scaling", L"缩放后描边"};
     UiLabel convert{"Convert to Comp", L"转换为合成"};
@@ -182,7 +186,7 @@ const UiLabels& Labels()
     return labels;
 }
 
-static_assert(STROKE_VERSION == PF_VERSION(1, 8, 1, PF_Stage_RELEASE, 1));
+static_assert(STROKE_VERSION == PF_VERSION(1, 9, 0, PF_Stage_RELEASE, 1));
 static_assert(STROKE_OUT_FLAGS == (PF_OutFlag_DEEP_COLOR_AWARE | PF_OutFlag_I_EXPAND_BUFFER |
                                    PF_OutFlag_SEND_UPDATE_PARAMS_UI | PF_OutFlag_I_DO_DIALOG));
 static_assert(STROKE_OUT_FLAGS2 ==
@@ -230,6 +234,7 @@ PF_Err ParamsSetup(PF_InData* in_data, PF_OutData* out_data)
 {
     PF_ParamDef def{};
     const auto& text = Labels();
+    PF_ADD_POPUPX(text.renderMode.Get(), 2, 1, text.renderModes.Get(), 0, OutputModeId);
     PF_ADD_POPUPX(text.mode.Get(), 5, 1, text.modes.Get(), PF_ParamFlag_SUPERVISE, ModeId);
     PF_ADD_FLOAT_SLIDERX(text.width.Get(), 0, 1024, 0, 100, 5,
                          PF_Precision_TENTHS, 0, 0, WidthId);
@@ -452,6 +457,8 @@ void ReadAppearance(PF_InData* in_data, PF_ParamDef* const params[], stroke::Set
     if (mode >= 1 && mode <= static_cast<int>(stroke::FillMode::Texture)) {
         settings.fillMode = static_cast<stroke::FillMode>(mode);
     }
+    settings.renderMode = params[OutputMode]->u.pd.value == static_cast<int>(stroke::RenderMode::StrokeOnly)
+        ? stroke::RenderMode::StrokeOnly : stroke::RenderMode::FinalView;
     settings.alphaThreshold = static_cast<float>(params[AlphaThreshold]->u.fs_d.value);
     ReadCornerSettings(params, settings);
     if (settings.fillMode == stroke::FillMode::SourceColor || settings.fillMode == stroke::FillMode::Texture) {
@@ -591,7 +598,7 @@ void DeleteSettings(void* data)
 PF_Err PreRender(PF_InData* in_data, PF_PreRenderExtra* extra)
 {
     constexpr ParamIndex renderParams[] = {
-        Mode, Width, AlphaThreshold, Feather, Opacity,
+        OutputMode, Mode, Width, AlphaThreshold, Feather, Opacity,
         CornerRoundness, ConcaveRoundness, VisualWidth, SharpenAlpha,
         LegacySquareCorners, UseLegacyCorners,
     };
@@ -728,7 +735,7 @@ PF_Err PreRender(PF_InData* in_data, PF_PreRenderExtra* extra)
         output.flags |= PF_RenderOutputFlag_RETURNS_EXTRA_PIXELS;
     }
     output.max_result_rect = Expanded(input.max_result_rect, padX, padY);
-    output.solid = !padX && !padY && input.solid;
+    output.solid = settings.renderMode == stroke::RenderMode::FinalView && !padX && !padY && input.solid;
 #if STROKE_CUDA_ENABLED
     if (extra->input->what_gpu == PF_GPU_Framework_CUDA && extra->input->gpu_data) {
         output.flags |= PF_RenderOutputFlag_GPU_RENDER_POSSIBLE;

@@ -591,6 +591,7 @@ PF_Err Render(PF_InData* in, const PF_SmartRenderInput& request, PF_EffectWorld*
         return err;
     }
     work.settings = DeviceSettings(settings);
+    work.strokeOnly = settings.renderMode == RenderMode::StrokeOnly;
     work.textureMapping = settings.texture;
     Scratch joinMemory(*devices, in->effect_ref, request.device_index);
     Scratch uploadBuffer(*devices, in->effect_ref, request.device_index, Scratch::Location::Host);

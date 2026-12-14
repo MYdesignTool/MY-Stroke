@@ -143,6 +143,12 @@ void TestLayerTexture()
     Check(output.At(-2, 0) == tile.At(0, 0) && output.At(-1, 0) == tile.At(1, 0),
           "Layer texture failed to tile in negative render coordinates");
     Check(output.At(0, 0) == source.At(0, 0), "Layer texture changed original opaque color");
+    auto isolated = settings;
+    isolated.opaqueRectangle = true;
+    isolated.renderMode = stroke::RenderMode::StrokeOnly;
+    stroke::RenderStroke(source.Input(), output.Output(), isolated, tile.Input());
+    Check(output.At(-1, 0) == tile.At(1, 0) && output.At(0, 0) == Image<float>::Pixel{},
+          "Stroke Only failed to isolate a translucent texture with a host solid hint");
 
     settings.texture.transform[2] = 0.5;
     stroke::RenderStroke(source.Input(), output.Output(), settings, tile.Input());
@@ -291,6 +297,69 @@ void TestStraightAlphaOnPartialPixels()
     stroke::RenderStroke(hidden.Input(), hiddenOutput.Output(), settings);
     Check(hiddenOutput.At(1, 0) == hidden.At(1, 0),
           "A stroke quantized to zero alpha erased hidden source RGB");
+    settings.renderMode = stroke::RenderMode::StrokeOnly;
+    stroke::RenderStroke(hidden.Input(), hiddenOutput.Output(), settings);
+    Check(hiddenOutput.At(0, 0) == Image<std::uint8_t>::Pixel{} &&
+          hiddenOutput.At(1, 0) == Image<std::uint8_t>::Pixel{},
+          "A stroke quantized to zero alpha retained source or fill RGB");
+}
+
+void TestRenderModes()
+{
+    Image<float> source(3, -1, 3, 1);
+    source.At(3, -1) = {1.0f, 0.0f, 1.0f, 0.0f};
+    source.At(4, -1) = {0.75f, 0.4f, 0.2f, 1.0f};
+    source.At(5, -1) = {0.0f, 0.9f, 0.3f, 0.1f};
+    Image<float> texture(0, 0, 1, 1);
+    texture.At(0, 0) = {0.5f, 1.2f, 0.0f, 0.5f};
+    Image<float> finalView(0, -1, 9, 1, 2);
+    auto only = finalView;
+    auto settings = OnePixelStroke();
+    Check(settings.renderMode == stroke::RenderMode::FinalView, "The default must keep the source visible");
+    settings.opacity = 0.5f;
+    settings.gradientStartOpacity = 0.25f;
+    settings.gradientEndOpacity = 0.75f;
+    settings.gradientEndPoint = {9.0, 0.0};
+    settings.texture = {{1, 0, 0, 0, 1, 0, 0, 0, 1}, 1, 1};
+    for (auto fill : {stroke::FillMode::Solid, stroke::FillMode::DistanceGradient,
+                      stroke::FillMode::PointGradient, stroke::FillMode::SourceColor, stroke::FillMode::Texture}) {
+        settings.fillMode = fill;
+        settings.renderMode = stroke::RenderMode::FinalView;
+        stroke::RenderStroke(source.Input(), finalView.Output(), settings, texture.Input());
+        settings.renderMode = stroke::RenderMode::StrokeOnly;
+        std::fill(only.pixels.begin(), only.pixels.end(), source.At(3, -1));
+        stroke::RenderStroke(source.Input(), only.Output(), settings, texture.Input());
+        Check(only.At(3, -1) == Image<float>::Pixel{} && only.At(0, -1) == Image<float>::Pixel{} &&
+              only.At(9, -1) == source.At(3, -1), "Stroke Only failed to clear the image or wrote into padding");
+        Check(only.At(2, -1) == finalView.At(2, -1) && only.At(2, -1)[0] > 0.0f,
+              "Stroke Only changed the exterior stroke");
+        const auto& src = source.At(4, -1);
+        const auto& visible = only.At(4, -1);
+        const auto& result = finalView.At(4, -1);
+        Check(visible[0] > 0.0f && Near(visible[0] + src[0], result[0]), "Incorrect visible stroke alpha");
+        for (int c = 1; c <= 3; ++c) {
+            Check(Near(visible[c] * visible[0] + src[c] * src[0], result[c] * result[0]),
+                  "Stroke Only included source color or premultiplied the fill twice");
+        }
+    }
+    const auto checkEmpty = [&] {
+        std::fill(only.pixels.begin(), only.pixels.end(), source.At(3, -1));
+        stroke::RenderStroke(source.Input(), only.Output(), settings);
+        for (int x = 0; x < only.width; ++x) {
+            Check(only.At(x, -1) == Image<float>::Pixel{}, "A disabled stroke left pixels in Stroke Only");
+        }
+    };
+    settings.fillMode = stroke::FillMode::Texture;
+    checkEmpty();
+    settings.fillMode = stroke::FillMode::DistanceGradient;
+    settings.gradientStartOpacity = settings.gradientEndOpacity = 0.0f;
+    checkEmpty();
+    settings.fillMode = stroke::FillMode::Solid;
+    settings.opacity = 0.0f;
+    checkEmpty();
+    settings.opacity = 1.0f;
+    settings.width = 0.0f;
+    checkEmpty();
 }
 
 void TestCornersFeatherAndPixelSize()
@@ -513,6 +582,15 @@ void TestSharpenedSourceAlpha()
     Check(sharpened10[1] - sharpened90[1] == 1, "Source sharpening did not restore the inner edge");
     Check(sharpened50[1] - sharpened50[0] == 100, "Source sharpening changed the visual stroke width");
 
+    // The red source contributes no green, so premultiplied green isolates the visible white stroke.
+    settings.renderMode = stroke::RenderMode::StrokeOnly;
+    stroke::RenderStroke(source.Input(), normal.Output(), settings);
+    for (int x = normal.x; x < normal.x + normal.width; ++x) {
+        Check(Near(normal.At(x, 3)[0], sharpened.At(x, 3)[0] * sharpened.At(x, 3)[2]),
+              "Stroke Only did not use the sharpened source alpha");
+    }
+    settings.renderMode = stroke::RenderMode::FinalView;
+
     // The pass also reconstructs pixels beyond the stroke's active seed range.
     settings.width = 1.0f;
     stroke::RenderStroke(source.Input(), sharpened.Output(), settings);
@@ -598,6 +676,10 @@ void TestGradientAndSourceColor()
     source16.At(0, 0) = {24576, 12288, 24576, 0};
     stroke::RenderStroke(source16.Input(), output16.Output(), settings);
     Check(output16.At(1, 0) == Image<std::uint16_t>::Pixel{32768, 12288, 24576, 0}, "16 bpc straight source color was altered");
+    settings.renderMode = stroke::RenderMode::StrokeOnly;
+    stroke::RenderStroke(source16.Input(), output16.Output(), settings);
+    Check(output16.At(0, 0) == Image<std::uint16_t>::Pixel{8192, 12288, 24576, 0},
+          "16 bpc Stroke Only changed the source-color fill or its visible alpha");
 }
 
 void TestPointGradient()
@@ -990,6 +1072,11 @@ void TestConcaveRoundness()
                                                          tiled.y + tiled.height), settings);
     }
     Check(tiled.pixels == after.pixels, "An inner join changed across output tile boundaries");
+    settings.renderMode = stroke::RenderMode::StrokeOnly;
+    stroke::RenderStroke(source.Input(), tiled.Output(), settings);
+    Check(tiled.At(30, 29) == red && tiled.At(0, 0) == Image<float>::Pixel{},
+          "Stroke Only lost the inner join or retained the opaque interior");
+    settings.renderMode = stroke::RenderMode::FinalView;
 
     // Leave a 2-pixel opening after subtracting the two straight strokes.
     for (int y = 41; y < 83; ++y) {
@@ -1084,6 +1171,7 @@ int main()
         TestLayerTexture();
         TestTextureTileModes();
         TestStraightAlphaOnPartialPixels();
+        TestRenderModes();
         TestCornersFeatherAndPixelSize();
         TestObliqueMiter();
         TestAcuteMiter();

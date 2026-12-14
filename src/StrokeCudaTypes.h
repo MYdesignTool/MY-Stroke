@@ -123,6 +123,7 @@ struct Work {
     Index traceCorners;
     double concaveReach;
     Index searchY;
+    Index strokeOnly;
 };
 
 static_assert(sizeof(DeviceAddress) == 8 && sizeof(Index) == 4);

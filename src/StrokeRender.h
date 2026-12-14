@@ -30,6 +30,7 @@ struct ImageView {
 };
 
 enum class FillMode { Solid = 1, DistanceGradient = 2, PointGradient = 3, SourceColor = 4, Texture = 5 };
+enum class RenderMode { FinalView = 1, StrokeOnly = 2 };
 
 struct Color {
     float red;
@@ -70,6 +71,7 @@ struct Settings {
     bool opaqueRectangle = false;
     // Inner fillet radius as a fraction of stroke width. Independent of convex joins.
     float concaveRoundness = 0.0f;
+    RenderMode renderMode = RenderMode::FinalView;
 };
 
 struct GradientProjection {

@@ -10,6 +10,7 @@
     var cornerRoundingId = strokeMatch + '-0035';
     var legacyCornersId = strokeMatch + '-0036';
     var concaveRoundnessId = strokeMatch + '-0037';
+    var renderModeId = strokeMatch + '-0038';
     var sharpenId = strokeMatch + '-0013';
     var gradientIds = ['0015', '0016', '0017', '0018'];
     var textureLayerId = strokeMatch + '-0019';
@@ -305,6 +306,8 @@
             }
             var concaveRoundness = effect.property(concaveRoundnessId);
             if (concaveRoundness) { result.concaveRoundness = readControl(concaveRoundness); }
+            var renderMode = effect.property(renderModeId);
+            if (renderMode) { result.renderMode = readControl(renderMode); }
             var sharpen = effect.property(sharpenId);
             if (sharpen) { result.sharpen = readControl(sharpen); }
             for (var g = 0; g < gradientIds.length; ++g) {
@@ -391,6 +394,8 @@
         if (concaveRoundness && existing.concaveRoundness) {
             writeControl(concaveRoundness, existing.concaveRoundness);
         }
+        var renderMode = stroke.property(renderModeId);
+        if (renderMode && existing.renderMode) { writeControl(renderMode, existing.renderMode); }
         for (var g = 0; g < gradientIds.length; ++g) {
             if (existing.gradient[g]) {
                 writeControl(stroke.property(strokeMatch + '-' + gradientIds[g]), existing.gradient[g]);

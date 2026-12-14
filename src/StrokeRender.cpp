@@ -106,10 +106,10 @@ std::array<Channel, 4> ReadPixel(const std::byte* address)
 }
 
 template<typename Channel>
-void CopyOriginal(const ConstImageView& source, const ImageView& destination,
-                  const Rect& sourceBounds, const Rect& outputBounds)
+void InitializeOutput(const ConstImageView& source, const ImageView& destination,
+                      const Rect& sourceBounds, const Rect& outputBounds, bool strokeOnly)
 {
-    const auto overlap = Intersect(sourceBounds, outputBounds);
+    const auto overlap = strokeOnly ? Rect{} : Intersect(sourceBounds, outputBounds);
     const auto bytesPerRow = static_cast<std::size_t>(destination.width) * PixelBytes<Channel>;
     for (auto y = outputBounds.top; y < outputBounds.bottom; ++y) {
         auto* row = PixelAt<Channel>(destination, outputBounds.left, y);
@@ -191,12 +191,25 @@ double RampSlope(double before, double center, double after)
 }
 
 template<typename Channel>
+Channel SharpenAlpha(const ConstImageView& source, const Rect& sourceBounds,
+                     Coordinate x, Coordinate y, double original, double threshold)
+{
+    // Leave native one- and two-pixel antialiasing in place.
+    constexpr double maxRampSlope = 0.25;
+    const auto horizontal = RampSlope(SourceAlpha<Channel>(source, sourceBounds, x - 1, y),
+                                      original, SourceAlpha<Channel>(source, sourceBounds, x + 1, y));
+    const auto vertical = RampSlope(SourceAlpha<Channel>(source, sourceBounds, x, y - 1),
+                                    original, SourceAlpha<Channel>(source, sourceBounds, x, y + 1));
+    const auto slope = horizontal + vertical;
+    return Encode<Channel>(slope > 0.0 && slope < maxRampSlope
+        ? Unit(0.5 + (original - threshold) / slope) : original);
+}
+
+template<typename Channel>
 void SharpenSourceAlpha(const ConstImageView& source, const ImageView& destination,
                         const Rect& sourceBounds, const Rect& outputBounds, double threshold)
 {
     const auto overlap = Intersect(sourceBounds, outputBounds);
-    // Leave native one- and two-pixel antialiasing in place.
-    constexpr double maxRampSlope = 0.25;
     for (auto y = overlap.top; y < overlap.bottom; ++y) {
         for (auto x = overlap.left; x < overlap.right; ++x) {
             auto* address = PixelAt<Channel>(destination, x, y);
@@ -204,15 +217,8 @@ void SharpenSourceAlpha(const ConstImageView& source, const ImageView& destinati
             if (!(original > 0.0 && original < 1.0)) {
                 continue;
             }
-            const auto horizontal = RampSlope(SourceAlpha<Channel>(source, sourceBounds, x - 1, y),
-                                              original, SourceAlpha<Channel>(source, sourceBounds, x + 1, y));
-            const auto vertical = RampSlope(SourceAlpha<Channel>(source, sourceBounds, x, y - 1),
-                                            original, SourceAlpha<Channel>(source, sourceBounds, x, y + 1));
-            const auto slope = horizontal + vertical;
-            if (slope > 0.0 && slope < maxRampSlope) {
-                const auto alpha = Encode<Channel>(Unit(0.5 + (original - threshold) / slope));
-                std::memcpy(address, &alpha, sizeof(alpha));
-            }
+            const auto alpha = SharpenAlpha<Channel>(source, sourceBounds, x, y, original, threshold);
+            std::memcpy(address, &alpha, sizeof(alpha));
         }
     }
 }
@@ -454,9 +460,15 @@ void CompositeStroke(const Settings& settings, const ConstImageView& source,
                      const Rect& sourceBounds, double threshold, double scaleX, double scaleY,
                      double width, double feather, double opacity, double roundness)
 {
-    auto pixel = ReadPixel<Channel>(address);
+    const bool strokeOnly = settings.renderMode == RenderMode::StrokeOnly;
+    auto pixel = strokeOnly ? std::array<Channel, 4>{} : ReadPixel<Channel>(address);
     const auto alpha = Unit(Decode(pixel[0]));
-    if (alpha >= 1.0) {
+    // Match the visible stroke in Final View, including the quantized, sharpened edge.
+    auto sourceAlpha = strokeOnly ? SourceAlpha<Channel>(source, sourceBounds, x, y) : alpha;
+    if (strokeOnly && settings.sharpenSourceAlpha && sourceAlpha > 0.0 && sourceAlpha < 1.0) {
+        sourceAlpha = Decode(SharpenAlpha<Channel>(source, sourceBounds, x, y, sourceAlpha, threshold));
+    }
+    if (sourceAlpha >= 1.0) {
         return;
     }
 
@@ -512,7 +524,7 @@ void CompositeStroke(const Settings& settings, const ConstImageView& source,
             });
         fillOpacity = textureSample.alpha;
     }
-    const auto strokeAlpha = (1.0 - alpha) * opacity * coverage * fillOpacity;
+    const auto strokeAlpha = (1.0 - sourceAlpha) * opacity * coverage * fillOpacity;
     if (strokeAlpha <= 0.0) {
         return;
     }
@@ -525,6 +537,9 @@ void CompositeStroke(const Settings& settings, const ConstImageView& source,
     const auto color = textured ? Color{textureSample.red, textureSample.green, textureSample.blue}
                                 : FillColor<Channel>(settings, source, sampleX, sampleY, fraction);
     const auto composite = [&](Channel channel, float value) {
+        if (strokeOnly) {
+            return Encode<Channel>(value);
+        }
         const auto original = alpha > 0.0 ? Decode(channel) * alpha : 0.0;
         return Encode<Channel>((original + value * strokeAlpha) / outputAlpha);
     };
@@ -545,7 +560,8 @@ void Render(const ConstImageView& source, const ImageView& destination, const Se
         return;
     }
     const auto sourceBounds = Bounds(source);
-    CopyOriginal<Channel>(source, destination, sourceBounds, outputBounds);
+    const bool strokeOnly = settings.renderMode == RenderMode::StrokeOnly;
+    InitializeOutput<Channel>(source, destination, sourceBounds, outputBounds, strokeOnly);
     const auto width = Positive(settings.width);
     const auto opacity = Unit(settings.opacity);
     if (width == 0.0 || opacity == 0.0 || sourceBounds.Empty() ||
@@ -553,7 +569,7 @@ void Render(const ConstImageView& source, const ImageView& destination, const Se
         return;
     }
     const auto threshold = Unit(settings.alphaThreshold / 255.0);
-    if (settings.sharpenSourceAlpha && rectangle.Empty()) {
+    if (!strokeOnly && settings.sharpenSourceAlpha && rectangle.Empty()) {
         SharpenSourceAlpha<Channel>(source, destination, sourceBounds, outputBounds, threshold);
     }
 
@@ -576,7 +592,7 @@ void Render(const ConstImageView& source, const ImageView& destination, const Se
         return;
     }
     if (!rectangle.Empty()) {
-        // The interior was copied above. Only the surrounding strips need
+        // The interior was initialized above. Only the surrounding strips need
         // compositing, and every nearest seed can be computed directly.
         for (auto y = output.top; y < output.bottom; ++y) {
             const auto draw = [&](Coordinate left, Coordinate right, bool uniform = false) {
