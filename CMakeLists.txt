@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.21)
 
-project(MYStroke VERSION 1.9.0 LANGUAGES CXX)
+project(MYStroke VERSION 1.9.1 LANGUAGES CXX)
 
 option(CONTOUR_BUILD_PLUGIN "Build the After Effects plug-in" ON)
 option(MY_STROKE_ENABLE_CUDA "Compile and embed the NVIDIA CUDA kernels" OFF)
@@ -153,4 +153,14 @@ if(BUILD_TESTING)
             MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
     endif()
     add_test(NAME StrokeRenderTests COMMAND StrokeRenderTests)
+
+    if(CONTOUR_BUILD_PLUGIN)
+        add_executable(StrokePreRenderTests tests/StrokePreRenderTests.cpp)
+        target_compile_features(StrokePreRenderTests PRIVATE cxx_std_17)
+        target_include_directories(StrokePreRenderTests SYSTEM PRIVATE
+            "${ae_examples}/Headers" "${ae_examples}/Headers/SP" "${ae_examples}/Headers/Win")
+        target_compile_definitions(StrokePreRenderTests PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN MSWindows)
+        add_dependencies(StrokePreRenderTests MYStroke)
+        add_test(NAME StrokePreRenderTests COMMAND StrokePreRenderTests "$<TARGET_FILE:MYStroke>")
+    endif()
 endif()

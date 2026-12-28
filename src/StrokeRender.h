@@ -107,7 +107,7 @@ inline bool CanUseOpaqueRectangle(const Settings& settings, int width, int heigh
 
 // Width and feather are in the same units as the size of one rendered pixel.
 // Pad an output request by this many rendered pixels on each side of the axis.
-int Padding(const Settings& settings, float pixelSize, bool extendedMiter = true);
+int Padding(const Settings& settings, float pixelSize);
 double ConcaveRadius(const Settings& settings);
 // Only the nearest-color lookup needs to reach beyond the original stroke.
 int SamplePadding(const Settings& settings, float pixelSize);

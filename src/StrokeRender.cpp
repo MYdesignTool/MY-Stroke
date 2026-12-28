@@ -806,7 +806,7 @@ int SamplePadding(const Settings& settings, float pixelSize)
                     static_cast<int>(std::min(extra, static_cast<double>(std::numeric_limits<int>::max()))));
 }
 
-int Padding(const Settings& settings, float pixelSize, bool extendedMiter)
+int Padding(const Settings& settings, float pixelSize)
 {
     const auto width = Positive(settings.width);
     if (width == 0.0 || Unit(settings.opacity) == 0.0) {
@@ -818,12 +818,9 @@ int Padding(const Settings& settings, float pixelSize, bool extendedMiter)
     auto radius = strokeReach + 1.5 * std::hypot(scaleX, scaleY);
     auto recovery = 0.0;
     if (UsesContourCorners(settings)) {
-        auto limit = miter::minimumMiterLimit;
-        if (extendedMiter) {
-            // A clipped corner can also extend transversely from its bisector.
-            limit = std::hypot(miter::MiterLimit(strokeReach, scaleX, scaleY), 1.0);
-            recovery = miter::VertexRecovery(width, scaleX, scaleY);
-        }
+        // A clipped corner can also extend transversely from its bisector.
+        const auto limit = std::hypot(miter::MiterLimit(strokeReach, scaleX, scaleY), 1.0);
+        recovery = miter::VertexRecovery(width, scaleX, scaleY);
         radius += (1.0 - Unit(settings.cornerRoundness)) * (limit - 1.0) * strokeReach;
     }
     const auto padding = std::ceil(radius / PixelSize(pixelSize) + recovery);

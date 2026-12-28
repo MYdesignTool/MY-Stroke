@@ -186,7 +186,7 @@ const UiLabels& Labels()
     return labels;
 }
 
-static_assert(STROKE_VERSION == PF_VERSION(1, 9, 0, PF_Stage_RELEASE, 1));
+static_assert(STROKE_VERSION == PF_VERSION(1, 9, 1, PF_Stage_RELEASE, 1));
 static_assert(STROKE_OUT_FLAGS == (PF_OutFlag_DEEP_COLOR_AWARE | PF_OutFlag_I_EXPAND_BUFFER |
                                    PF_OutFlag_SEND_UPDATE_PARAMS_UI | PF_OutFlag_I_DO_DIALOG));
 static_assert(STROKE_OUT_FLAGS2 ==
@@ -578,18 +578,6 @@ PF_LRect Intersected(const PF_LRect& a, const PF_LRect& b)
     return HasArea(result) ? result : PF_LRect{};
 }
 
-PF_LRect United(const PF_LRect& a, const PF_LRect& b)
-{
-    if (!HasArea(a)) {
-        return b;
-    }
-    if (!HasArea(b)) {
-        return a;
-    }
-    return {std::min(a.left, b.left), std::min(a.top, b.top),
-            std::max(a.right, b.right), std::max(a.bottom, b.bottom)};
-}
-
 void DeleteSettings(void* data)
 {
     delete static_cast<stroke::Settings*>(data);
@@ -725,15 +713,9 @@ PF_Err PreRender(PF_InData* in_data, PF_PreRenderExtra* extra)
     const int padX = stroke::Padding(settings, settings.pixelSizeX);
     const int padY = stroke::Padding(settings, settings.pixelSizeY);
     const auto expandedResult = Expanded(available, padX, padY);
+    // Keep the full stroke extent for bounds queries, but only return the requested
+    // pixels. Extra rows or columns at the top/left displace GPU Drop Shadow's input.
     output.result_rect = Intersected(extra->input->output_request.rect, expandedResult);
-    if ((padX || padY) && hasAllInput && HasArea(extra->input->output_request.rect)) {
-        // Keep ordinary overscan for layer edges. The larger acute-tip envelope
-        // is only returned where the host actually requested those pixels.
-        const auto ordinary = Expanded(available, stroke::Padding(settings, settings.pixelSizeX, false),
-                                       stroke::Padding(settings, settings.pixelSizeY, false));
-        output.result_rect = United(output.result_rect, ordinary);
-        output.flags |= PF_RenderOutputFlag_RETURNS_EXTRA_PIXELS;
-    }
     output.max_result_rect = Expanded(input.max_result_rect, padX, padY);
     output.solid = settings.renderMode == stroke::RenderMode::FinalView && !padX && !padY && input.solid;
 #if STROKE_CUDA_ENABLED
