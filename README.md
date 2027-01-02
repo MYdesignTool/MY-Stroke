@@ -2,6 +2,13 @@
 
 MY Stroke 是面向 After Effects 2023（23.x）及以上版本的 Windows x64 原生描边效果。它沿输入图层的 Alpha 轮廓向外扩展，默认把描边合成在原图下方，也可以单独输出透明背景上的描边。可用于文字、形状、透明图片、预合成及带 Alpha 通道的视频。
 
+[![Release](https://img.shields.io/github/v/release/MYdesignTool/MY-Stroke?label=Release)](https://github.com/MYdesignTool/MY-Stroke/releases)
+[![Platform](https://img.shields.io/badge/Windows-x64-0078D4)](#安装与使用)
+[![After Effects](https://img.shields.io/badge/After%20Effects-2023%2B-9999FF)](#安装与使用)
+[![License](https://img.shields.io/badge/License-GPL--3.0-blue)](LICENSE)
+
+**[下载插件](https://github.com/MYdesignTool/MY-Stroke/releases)** · [安装与使用](#安装与使用) · [参数说明](#参数) · [反馈问题](https://github.com/MYdesignTool/MY-Stroke/issues)
+
 ## 安装与使用
 
 1. 在 [GitHub Releases](https://github.com/MYdesignTool/MY-Stroke/releases) 下载英文版（`en`）或简体中文版（`zh-CN`）。
@@ -96,3 +103,9 @@ cmake --build build/en --config Release
 ```
 
 `MY_STROKE_NVRTC_ROOT` 也可指定包含 `bin` 的 NVIDIA NVRTC 解压目录。使用已停止支持 `compute_52` 的编译器时，可以设置 `-DMY_STROKE_CUDA_ARCHITECTURE=75`，构建面向 Turing 及更新架构的版本。[NVIDIA NVRTC 文档](https://docs.nvidia.com/cuda/archive/11.8.0/nvrtc/index.html)
+
+## 开源许可
+
+MY Stroke 的项目原创代码采用 **GNU General Public License v3.0（GPL-3.0-only）**，完整条款见 [LICENSE](LICENSE)。Adobe After Effects SDK、NVIDIA CUDA/NVRTC 等外部依赖不由本项目重新授权，适用其各自的许可条款。
+
+© MYdesignTool
